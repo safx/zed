@@ -22,8 +22,8 @@ use gpui::{
     Action, Anchor, AnyElement, App, AsyncWindowContext, ClickEvent, ClipboardItem, Context,
     DragMoveEvent, Entity, EntityId, EventEmitter, ExternalPaths, FocusHandle, FocusOutEvent,
     Focusable, KeyContext, MouseButton, NavigationDirection, Pixels, Point, PromptLevel, Render,
-    ScrollHandle, Subscription, Task, TaskExt, WeakEntity, WeakFocusHandle, Window, actions,
-    prelude::*,
+    ScrollHandle, Subscription, Task, TaskExt, WeakEntity, WeakFocusHandle, Window,
+    WindowControlArea, actions, prelude::*,
 };
 use itertools::Itertools;
 use language::{Capability, DiagnosticSeverity};
@@ -453,6 +453,7 @@ pub struct Pane {
     /// If a certain project item wants to get recreated with specific data, it can persist its data before the recreation here.
     pub project_item_restoration_data: HashMap<ProjectItemKind, Box<dyn Any + Send>>,
     welcome_page: Option<Entity<crate::welcome::WelcomePage>>,
+    tab_bar_drag_area: bool,
 }
 
 pub struct ActivationHistoryEntry {
@@ -623,6 +624,7 @@ impl Pane {
             diagnostic_summary_update: Task::ready(()),
             project_item_restoration_data: HashMap::default(),
             welcome_page: None,
+            tab_bar_drag_area: false,
         }
     }
 
@@ -3732,6 +3734,9 @@ impl Pane {
             .min_w_6()
             .h(Tab::container_height(cx))
             .flex_grow_1()
+            .when(self.tab_bar_drag_area, |d| {
+                d.window_control_area(WindowControlArea::Drag)
+            })
             // HACK: This empty child is currently necessary to force the drop target to appear
             // despite us setting a min width above.
             .child("")
@@ -3778,6 +3783,9 @@ impl Pane {
             .flex_grow_1()
             .border_l_1()
             .border_color(cx.theme().colors().border)
+            .when(self.tab_bar_drag_area, |d| {
+                d.window_control_area(WindowControlArea::Drag)
+            })
             // HACK: This empty child is currently necessary to force the drop target to appear
             // despite us setting a min width above.
             .child("")
@@ -4325,6 +4333,10 @@ impl Pane {
 
     pub fn set_zoom_out_on_close(&mut self, zoom_out_on_close: bool) {
         self.zoom_out_on_close = zoom_out_on_close;
+    }
+
+    pub fn set_tab_bar_drag_area(&mut self, enabled: bool) {
+        self.tab_bar_drag_area = enabled;
     }
 }
 
