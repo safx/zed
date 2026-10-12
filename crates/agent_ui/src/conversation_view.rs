@@ -712,7 +712,7 @@ impl Conversation {
     }
 }
 
-pub(crate) struct RootThreadUpdated;
+pub struct RootThreadUpdated;
 
 impl EventEmitter<RootThreadUpdated> for ConversationView {}
 
@@ -832,6 +832,7 @@ pub struct ConversationView {
     workspace: WeakEntity<Workspace>,
     project: Entity<Project>,
     thread_store: Option<Entity<ThreadStore>>,
+    initial_work_dirs: Option<PathList>,
     pub(crate) thread_id: ThreadId,
     pub(crate) root_session_id: Option<acp_v2::SessionId>,
     server_state: ServerState,
@@ -863,6 +864,13 @@ impl ConversationView {
             .agent_display_name(&id)
             .or_else(|| connection.agent_display_name().map(SharedString::from))
             .unwrap_or(id.0)
+    }
+
+    pub fn load_error(&self) -> Option<&LoadError> {
+        match &self.server_state {
+            ServerState::LoadError { error } => Some(error),
+            _ => None,
+        }
     }
 
     pub fn has_auth_methods(&self) -> bool {
@@ -923,7 +931,7 @@ impl ConversationView {
         })
     }
 
-    pub(crate) fn root_thread(&self, cx: &App) -> Option<Entity<AcpThread>> {
+    pub fn root_thread(&self, cx: &App) -> Option<Entity<AcpThread>> {
         self.root_thread_view()
             .map(|view| view.read(cx).thread.clone())
     }
@@ -1122,6 +1130,7 @@ impl ConversationView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let initial_work_dirs = work_dirs.clone();
         let agent_server_store = project.read(cx).agent_server_store().clone();
         let code_span_resolver = AgentCodeSpanResolver::new(&project.downgrade(), cx);
         let mut subscriptions = vec![
@@ -1189,6 +1198,7 @@ impl ConversationView {
             ),
             recovery: None,
             saved_submissions: Vec::new(),
+            initial_work_dirs,
             pending_selections: Vec::new(),
             notification_tag: None,
             notification_for_action: false,
@@ -1335,7 +1345,7 @@ impl ConversationView {
             self.connection_store.clone(),
             self.connection_key.clone(),
             resume_session_id,
-            work_dirs,
+            work_dirs.or_else(|| self.initial_work_dirs.clone()),
             title,
             self.project.clone(),
             None,
@@ -1973,7 +1983,7 @@ impl ConversationView {
         cx: &mut Context<Self>,
     ) {
         // Reattachment after observation loss must not reuse the cached, closed connection.
-        if self.recovery.is_some() {
+        if self.recovery.is_some() || cx.try_global::<crate::AgentUiHost>().is_some() {
             return;
         }
         // If we're in a LoadError state OR have a thread_error set (which can happen
@@ -2545,6 +2555,7 @@ impl ConversationView {
                         let login = login_task.await?;
                         this.update_in(cx, |_this, window, cx| {
                             Self::spawn_external_agent_login(
+                                cx.entity_id(),
                                 login,
                                 workspace,
                                 project,
@@ -2784,6 +2795,7 @@ impl ConversationView {
     }
 
     fn spawn_external_agent_login(
+        conversation_id: gpui::EntityId,
         login: task::SpawnInTerminal,
         workspace: Entity<Workspace>,
         project: Entity<Project>,
@@ -2792,9 +2804,13 @@ impl ConversationView {
         window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<()>> {
-        let Some(terminal_panel) = workspace.read(cx).panel::<TerminalPanel>(cx) else {
+        let terminal_panel = workspace.read(cx).panel::<TerminalPanel>(cx);
+        let host_spawn = cx
+            .try_global::<crate::AgentUiHost>()
+            .map(|host| host.spawn_terminal_login);
+        if terminal_panel.is_none() && host_spawn.is_none() {
             return Task::ready(Err(anyhow!("Terminal panel is unavailable")));
-        };
+        }
 
         window.spawn(cx, async move |cx| {
             let mut task = project
@@ -2805,16 +2821,22 @@ impl ConversationView {
                 })
                 .await?;
             task.shell = task::Shell::WithArguments {
-                program: task.command.take().expect("login command should be set"),
+                program: task.command.take().context("Login command is missing")?,
                 args: std::mem::take(&mut task.args),
                 title_override: None,
             };
 
-            let terminal = terminal_panel
-                .update_in(cx, |terminal_panel, window, cx| {
-                    terminal_panel.spawn_task(&task, window, cx)
-                })?
-                .await?;
+            let terminal = if let Some(spawn) = host_spawn {
+                cx.update(|window, cx| spawn(conversation_id, task, project.clone(), window, cx))?
+                    .await?
+            } else {
+                terminal_panel
+                    .context("Terminal panel is unavailable")?
+                    .update_in(cx, |terminal_panel, window, cx| {
+                        terminal_panel.spawn_task(&task, window, cx)
+                    })?
+                    .await?
+            };
 
             let success_patterns = match method.0.as_ref() {
                 "claude-login" | GEMINI_TERMINAL_AUTH_METHOD_ID => vec![
@@ -2877,6 +2899,7 @@ impl ConversationView {
                             return cx
                                 .update(|window, cx| {
                                     Self::spawn_external_agent_login(
+                                        conversation_id,
                                         login,
                                         workspace,
                                         project.clone(),
@@ -3422,6 +3445,13 @@ impl ConversationView {
                     message.push_str("\n");
                     message.push_str(stderr);
                 };
+                if cx.try_global::<crate::AgentUiHost>().is_some() && status.code() == Some(127) {
+                    message.push_str(&format!(
+                        "\nInstall @agentclientprotocol/codex-acp and make codex-acp available on PATH, or configure agent_servers.codex-acp in {} with type custom and an absolute command path.",
+                        paths::settings_file().display()
+                    ));
+                    message.push_str("\n{\"agent_servers\":{\"codex-acp\":{\"type\":\"custom\",\"command\":\"/absolute/path/to/codex-acp\",\"args\":[],\"env\":{}}}}");
+                }
                 ("Failed to Launch", message)
             }
             LoadError::Other(msg) => ("Failed to Launch", msg.to_string()),
@@ -3577,6 +3607,10 @@ impl ConversationView {
             return false;
         }
 
+        if let Some(host) = cx.try_global::<crate::AgentUiHost>() {
+            return (host.is_conversation_visible)(cx.entity_id(), window, cx);
+        }
+
         if let Some(multi_workspace) = window.root::<MultiWorkspace>().flatten() {
             self.is_visible(&multi_workspace, cx)
         } else {
@@ -3588,14 +3622,7 @@ impl ConversationView {
 
     #[cfg(feature = "audio")]
     fn play_notification_sound(&self, window: &Window, cx: &mut Context<Self>) {
-        let visible = window.is_window_active()
-            && if let Some(mw) = window.root::<MultiWorkspace>().flatten() {
-                self.is_visible(&mw, cx)
-            } else {
-                self.workspace
-                    .upgrade()
-                    .is_some_and(|workspace| self.is_visible_in_agent_panel(&workspace, cx))
-            };
+        let visible = self.agent_status_visible(window, cx);
         let settings = AgentSettings::get_global(cx);
         if settings.play_sound_when_agent_done.should_play(visible) {
             Audio::play_sound(Sound::AgentDone, cx);
@@ -3723,11 +3750,26 @@ impl ConversationView {
             Some(project_name) => format!("{caption} · {project_name}").into(),
             None => caption,
         };
+        let host_activate = cx
+            .try_global::<crate::AgentUiHost>()
+            .map(|host| host.activate_conversation);
+        let window_handle = window.window_handle();
+        let conversation_id = cx.entity_id();
         super::system_notifications::show(cx, tag.clone(), title, body, move |cx| {
             if let Some(view) = view.upgrade() {
                 view.update(cx, |view, cx| {
                     view.dismiss_notifications(cx);
                 });
+            }
+            if let Some(activate) = host_activate {
+                cx.activate(true);
+                window_handle
+                    .update(cx, |_, window, cx| {
+                        activate(conversation_id, window, cx);
+                        window.activate_window();
+                    })
+                    .log_err();
+                return;
             }
             let Some(handle) = handle else { return };
             cx.activate(true);
@@ -3796,7 +3838,7 @@ impl ConversationView {
         }
     }
 
-    pub(crate) fn dismiss_notifications(&mut self, cx: &mut Context<Self>) -> bool {
+    pub fn dismiss_notifications(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(tag) = self.notification_tag.take() else {
             return false;
         };
