@@ -855,6 +855,10 @@ impl MessageEditor {
             .all(char::is_whitespace)
     }
 
+    pub(crate) fn has_draft(&self, cx: &App) -> bool {
+        !self.editor.read(cx).text(cx).is_empty() || !self.mention_set.read(cx).is_empty()
+    }
+
     fn validate_slash_commands(
         text: &str,
         available_commands: &[acp_v2::AvailableCommand],
