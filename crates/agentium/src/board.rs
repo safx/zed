@@ -16,15 +16,27 @@ pub const BOARD_FORMAT_VERSION: u32 = 1;
 pub struct Board {
     #[serde(default)]
     pub version: u32,
+    // No UI edits this list: the app writes board.json from memory, so it is
+    // edited by hand while Agentium is not running.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub statuses: Vec<TaskStatus>,
     // Vec order is priority order (top = highest).
     #[serde(default)]
     pub tasks: Vec<BoardTask>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct TaskStatus {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }
 
 impl Default for Board {
     fn default() -> Self {
         Board {
             version: BOARD_FORMAT_VERSION,
+            statuses: Vec::new(),
             tasks: Vec::new(),
         }
     }
@@ -42,6 +54,9 @@ pub struct BoardTask {
     pub archived: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub collapsed: bool,
+    /// The name of one of `Board::statuses`; `None` shows no status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
     // Manually linked PRs. Each belongs to the arena(s) of this task whose
     // origin is the same repository; see `pr_ref_matches_remote`.
     #[serde(default)]
@@ -327,6 +342,36 @@ impl Board {
         changed
     }
 
+    pub fn status(&self, name: &str) -> Option<&TaskStatus> {
+        self.statuses.iter().find(|status| status.name == name)
+    }
+
+    /// Clears each task status that `statuses` no longer names, such as one
+    /// renamed or removed by hand.
+    pub fn clear_undefined_statuses(&mut self) {
+        let statuses = &self.statuses;
+        for task in &mut self.tasks {
+            if task
+                .status
+                .as_deref()
+                .is_some_and(|name| !statuses.iter().any(|status| status.name == name))
+            {
+                task.status = None;
+            }
+        }
+    }
+
+    pub fn set_task_status(&mut self, task_id: Uuid, status: Option<String>) -> anyhow::Result<()> {
+        if let Some(name) = &status {
+            anyhow::ensure!(
+                self.status(name).is_some(),
+                "board.json defines no status named {name:?}"
+            );
+        }
+        self.task_mut(task_id)?.status = status;
+        Ok(())
+    }
+
     pub fn task_mut(&mut self, task_id: Uuid) -> anyhow::Result<&mut BoardTask> {
         self.tasks
             .iter_mut()
@@ -353,6 +398,7 @@ impl Board {
                     worktrees,
                     archived: false,
                     collapsed: false,
+                    status: None,
                     prs: Vec::new(),
                 });
             }
@@ -403,13 +449,15 @@ pub fn board_path() -> PathBuf {
 
 pub fn load_board() -> Board {
     let path = board_path();
-    match std::fs::read_to_string(&path) {
+    let mut board: Board = match std::fs::read_to_string(&path) {
         Ok(content) => serde_json::from_str(&content)
             .map_err(|error| anyhow::anyhow!("Failed to parse {}: {error}", path.display()))
             .log_err()
             .unwrap_or_default(),
         Err(_) => Board::default(),
-    }
+    };
+    board.clear_undefined_statuses();
+    board
 }
 
 pub fn write_board(board: &Board) -> anyhow::Result<()> {
@@ -584,6 +632,7 @@ mod tests {
     fn sample_board() -> Board {
         Board {
             version: 1,
+            statuses: Vec::new(),
             tasks: vec![BoardTask {
                 id: Uuid::new_v4(),
                 title: "XXXをYYYする".to_string(),
@@ -604,6 +653,7 @@ mod tests {
                 worktrees: vec![PathBuf::from("/tmp/example")],
                 archived: false,
                 collapsed: false,
+                status: None,
                 prs: Vec::new(),
             }],
         }
@@ -699,6 +749,7 @@ mod tests {
             worktrees: Vec::new(),
             archived: true,
             collapsed: false,
+            status: None,
             prs: Vec::new(),
         });
         let id = board.tasks[0].id;
@@ -881,6 +932,7 @@ mod tests {
             worktrees: vec![worktree.clone()],
             archived: false,
             collapsed: false,
+            status: None,
             prs: Vec::new(),
         });
         let error = board.resolve_target(None, Some(&worktree)).unwrap_err();
@@ -923,6 +975,52 @@ mod tests {
     }
 
     #[test]
+    fn a_task_loses_a_status_the_board_no_longer_defines() {
+        let json = r#"{
+            "version": 1,
+            "statuses": [{ "name": "In Progress" }, { "name": "WfR", "description": "Waiting for release" }],
+            "tasks": [
+                { "id": "162fbb1b-61c2-4172-a78c-5a32a15615d2", "title": "kept", "status": "WfR" },
+                { "id": "262fbb1b-61c2-4172-a78c-5a32a15615d2", "title": "renamed", "status": "Testing" },
+                { "id": "362fbb1b-61c2-4172-a78c-5a32a15615d2", "title": "none" }
+            ]
+        }"#;
+        let mut board: Board = serde_json::from_str(json).unwrap();
+        board.clear_undefined_statuses();
+        let statuses: Vec<Option<&str>> =
+            board.tasks.iter().map(|task| task.status.as_deref()).collect();
+        assert_eq!(statuses, [Some("WfR"), None, None]);
+        assert_eq!(
+            board.status("WfR").and_then(|status| status.description.as_deref()),
+            Some("Waiting for release")
+        );
+
+        let written = serde_json::to_value(&board).unwrap();
+        assert_eq!(written["tasks"][0]["status"], "WfR");
+        assert!(written["tasks"][1].get("status").is_none());
+        assert_eq!(written["statuses"][0], serde_json::json!({ "name": "In Progress" }));
+    }
+
+    #[test]
+    fn a_task_takes_only_a_status_the_board_defines() {
+        let mut board = sample_board();
+        board.statuses = vec![TaskStatus {
+            name: "Done".to_string(),
+            description: None,
+        }];
+        let task_id = board.tasks[0].id;
+
+        assert!(board.set_task_status(task_id, Some("Testing".to_string())).is_err());
+        assert_eq!(board.tasks[0].status, None);
+
+        board.set_task_status(task_id, Some("Done".to_string())).unwrap();
+        assert_eq!(board.tasks[0].status.as_deref(), Some("Done"));
+
+        board.set_task_status(task_id, None).unwrap();
+        assert_eq!(board.tasks[0].status, None);
+    }
+
+    #[test]
     fn merge_issue_metadata_applies_to_every_matching_task() {
         let mut board = sample_board();
         let reference = IssueRef::GitHub {
@@ -936,6 +1034,7 @@ mod tests {
             worktrees: Vec::new(),
             archived: false,
             collapsed: false,
+            status: None,
             prs: Vec::new(),
         });
         assert!(board.merge_issue_metadata(&reference, Some("shared title"), None, None));
