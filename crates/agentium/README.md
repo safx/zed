@@ -114,9 +114,20 @@ Pressing any key while focused on a terminal clears its dot (and border). Openin
 
 Task Overview is the column between the sidebar and the arena. It shows the selected task: its issues, the task's coordinator control, arenas (name, branch, directory and pull requests; click to switch, click the active name to rename, right-click for the arena menu, **+** to open the new-tab menu in that arena), closed worktrees, agent sessions, To do items, questions, and pull requests. An arena without a task gets an arena-scoped overview. Selecting a task in the sidebar returns the center to the arena last used for that task; switching arenas selects the task that contains the arena. The refresh button in a task's heading re-fetches its issues and pull requests through `gh`/`bee`, the same as `agentium task info --update`; it spins while fetching, and unavailable providers or failed fetches are listed under the heading until dismissed. The chevron in the heading hides the column for the selected task only; each task (and task-less arena) keeps its own shown/hidden state until Agentium quits, and opening an item or a To do badge shows the column again. Drag its right edge to resize it (double-click resets; the width is not persisted). The **+** on an arena row opens the new-tab menu beside the row and switches to that arena, so the tab lands there.
 
-The sidebar shows one line per task. Left of its name, one dot shows the agent state that most needs you: waiting for permission (orange), then failed (red), completed (blue), running (green); its tooltip lists the states it hides. Right of the name are a white dot while a non-agent process runs and a teal badge with the pending To do items and questions of that task. There are no per-agent or per-arena rows under a task. Clicking a To do badge shows the task’s overview; there is no standalone To do tab or Inbox tab.
+The sidebar shows one line per task. Left of its name, one dot shows the agent state that most needs you: waiting for permission (orange), then failed (red), completed (blue), running (green); its tooltip lists the states it hides. Right of the name are the task's status, a white dot while a non-agent process runs and a teal badge with the pending To do items and questions of that task. There are no per-agent or per-arena rows under a task. Clicking a To do badge shows the task’s overview; there is no standalone To do tab or Inbox tab.
 
 Keyboard shortcuts that create tabs (`Cmd+T`, `Cmd+Shift+T`, `Ctrl+~`) work while the overview column has focus and target the active arena.
+
+A task can have a status, shown in the sidebar and beside the task's name in Task Overview, and chosen from **Status** in the task's right-click menu (**No Status** clears it). The statuses are listed in `board.json` and have no editor; edit them while Agentium is not running, since the app writes `board.json` from memory and would overwrite the change:
+
+```json
+"statuses": [
+  { "name": "In Progress" },
+  { "name": "WfR", "description": "Waiting for release. Propose nothing until it ships." }
+],
+```
+
+A task names its status with `"status": "WfR"`. A status the list no longer has is cleared from its tasks when Agentium loads the board, so renaming one clears it from its tasks. The menu has no **Status** while the list is empty. The optional `description` is printed by `task info --status-description`, which the hub (*Limited auto*) reads and follows.
 
 Every agent tab of the task except the Task Coordinator is listed under **Agents**, assigned or not, one line each with name, model and status; clicking the row opens the agent tab, the status button opens the agent's activity, including permission responses, and the row's context menu shows or hides its latest Request and Response, hidden by default (the first sentence or the coordinator's summary first; Show more / Show original toggles the received text). A To do item's assignee row shows only the agent's name and state.
 
@@ -233,7 +244,7 @@ Manage the task board. `new` / `add-issue` / `add-arena` / `add-pr` / `done` mut
 ```
 agentium task new <TITLE> [--issue <ISSUE>]... [--arena <PATH>]...
 agentium task list [--json]
-agentium task info [--task <TASK>] [--update] [--json]
+agentium task info [--task <TASK>] [--update] [--json] [--status-description]
 agentium task add-issue <ISSUE> [--task <TASK>]
 agentium task add-arena [<PATH>] [--task <TASK>]
 agentium task add-pr <PR> [--task <TASK>]
@@ -246,9 +257,10 @@ agentium task done <TASK>
 - When `--task` is omitted, the task containing the current directory's worktree (or a subdirectory of it) is used (errors with candidates if ambiguous)
 - `task add-arena` defaults to the current directory; paths are canonicalized; it refuses a path that is already inside a worktree linked to the task
 - `task list --json` includes archived tasks and task ids; the plain listing hides archived tasks
-- `task info` prints the task's issues and its arenas with their PR state; PRs linked via `add-pr` are marked `(linked)`, and linked PRs whose repository matches none of the task's arenas are listed under `unlinked:`. Branch/commit/origin are always read locally via `git`. Arena PR data comes from the running app's PR cache (or, with no app running, `pr_cache.json` on disk), so values for arenas that were not recently active can be stale
+- `task info` prints the task's status, if any, its issues and its arenas with their PR state; PRs linked via `add-pr` are marked `(linked)`, and linked PRs whose repository matches none of the task's arenas are listed under `unlinked:`. Branch/commit/origin are always read locally via `git`. Arena PR data comes from the running app's PR cache (or, with no app running, `pr_cache.json` on disk), so values for arenas that were not recently active can be stale
 - `task info --update` re-fetches PRs and issue metadata via `gh`/`bee`. This requires a running Agentium: the app performs the fetch and applies the result through the same path as PR polling, so `board.json` / `pr_cache.json` are updated and the Tasks sidebar reflects the refreshed values immediately. Without a running instance, `--update` errors instead of fetching. A fetch failure for one worktree or issue (provider unavailable, `gh`/`bee` error) is printed to stderr as a warning and leaves that worktree's/issue's cached value untouched
 - `task list --json` prints the array of tasks (the app's reply's `tasks` field, or, with no app running, `board.json`'s tasks). `task info --json` prints the whole reply object (`ok`, `index`, `task`, `prs`, `warnings`) as JSON, whether or not an app is running
+- `task info --status-description` also prints the status's `description` from `board.json`, indented under the `status:` line (as `status_description` with `--json`). It is left out otherwise because it is written for the hub, not for every agent reading `task info`
 
 Issue metadata (title, state, URL) is fetched by the running app via `gh issue view` for GitHub and `bee issue view` for Backlog. Backlog integration requires the [`bee`](https://nulab.github.io/bee/) CLI, authenticated via `bee auth login`; without it, issues are shown by key only.
 

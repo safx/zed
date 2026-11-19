@@ -83,6 +83,10 @@ pub struct TaskInfoReply {
     /// 1-based position in `task list` output; `None` for an archived task.
     pub index: Option<usize>,
     pub task: board::BoardTask,
+    /// The description `board.json` gives `task.status`; the CLI prints it
+    /// only with `--status-description`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_description: Option<String>,
     /// Keyed by the same canonical path strings as `pr_cache`, one entry per
     /// worktree of `task`.
     pub prs: HashMap<String, Vec<PrInfo>>,
@@ -5754,9 +5758,15 @@ impl AgentiumApp {
                 (key, prs)
             })
             .collect();
+        let status_description = task
+            .status
+            .as_deref()
+            .and_then(|name| self.board.status(name))
+            .and_then(|status| status.description.clone());
         Ok(TaskInfoReply {
             index,
             task: task.clone(),
+            status_description,
             prs,
             warnings: Vec::new(),
         })
@@ -6199,6 +6209,13 @@ impl AgentiumApp {
         self.board_changed(cx);
     }
 
+    fn set_task_status(&mut self, task_id: Uuid, status: Option<String>, cx: &mut Context<Self>) {
+        if self.board.set_task_status(task_id, status).log_err().is_none() {
+            return;
+        }
+        self.board_changed(cx);
+    }
+
     fn archive_task(&mut self, task_id: Uuid, cx: &mut Context<Self>) {
         if let Ok(task) = self.board.task_mut(task_id) {
             task.archived = true;
@@ -6294,8 +6311,40 @@ impl AgentiumApp {
     ) {
         let this = cx.entity();
         self.badge_menu.take();
+        let statuses: Vec<String> = self
+            .board
+            .statuses
+            .iter()
+            .map(|status| status.name.clone())
+            .collect();
+        let current_status = self
+            .board
+            .tasks
+            .iter()
+            .find(|task| task.id == task_id)
+            .and_then(|task| task.status.clone());
         let context_menu = ContextMenu::build(window, cx, |menu, window, _| {
-            menu.entry(
+            let status_this = this.clone();
+            menu.when(!statuses.is_empty(), |menu| {
+                menu.submenu("Status", move |menu, window, _| {
+                    let options = std::iter::once(None).chain(statuses.iter().cloned().map(Some));
+                    options.fold(menu, |menu, option| {
+                        let label = option.clone().unwrap_or_else(|| "No Status".to_string());
+                        let toggled = option == current_status;
+                        menu.toggleable_entry(
+                            label,
+                            toggled,
+                            IconPosition::Start,
+                            None,
+                            window.handler_for(&status_this, move |this, _, cx| {
+                                this.set_task_status(task_id, option.clone(), cx);
+                            }),
+                        )
+                    })
+                })
+                .separator()
+            })
+            .entry(
                 "Rename…",
                 None,
                 window.handler_for(&this, move |this, window, cx| {
@@ -8860,7 +8909,7 @@ impl AgentiumApp {
                 .child("Select a task or open an arena.")
                 .into_any_element();
         };
-        let (title, paths, arena_ids) = match scope {
+        let (title, status, paths, arena_ids) = match scope {
             task_overview::OverviewScope::Task(id) => {
                 let Some(task) = self.board.tasks.iter().find(|task| task.id == id) else {
                     return div()
@@ -8870,6 +8919,7 @@ impl AgentiumApp {
                 };
                 (
                     task.title.clone(),
+                    task.status.clone(),
                     task.worktrees.clone(),
                     self.live_arena_entity_ids_for_task(id),
                 )
@@ -8884,6 +8934,7 @@ impl AgentiumApp {
                 let arena = arena.read(cx);
                 (
                     arena.name.clone(),
+                    None,
                     arena.working_directory.clone().into_iter().collect(),
                     vec![id],
                 )
@@ -8899,7 +8950,21 @@ impl AgentiumApp {
         let heading = h_flex()
                     .gap_2()
                     .items_center()
-                    .child(div().flex_1().min_w_0().truncate().text_xl().child(title))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_2()
+                            .items_center()
+                            .child(div().min_w_0().truncate().text_xl().child(title))
+                            .children(status.map(|status| {
+                                div()
+                                    .flex_none()
+                                    .text_sm()
+                                    .text_color(colors.text_muted)
+                                    .child(status)
+                            })),
+                    )
                     .children(refresh_button)
                     .child(
                         IconButton::new("overview-collapse", IconName::ChevronLeft)
@@ -11159,6 +11224,7 @@ impl AgentiumApp {
         struct TaskData {
             id: Uuid,
             title: String,
+            status: Option<String>,
             worktree_paths: Vec<PathBuf>,
             worktrees: Vec<WorktreeRow>,
         }
@@ -11168,6 +11234,7 @@ impl AgentiumApp {
             .map(|task| TaskData {
                 id: task.id,
                 title: task.title.clone(),
+                status: task.status.clone(),
                 worktree_paths: task.worktrees.clone(),
                 worktrees: self
                     .board_cache
@@ -11238,6 +11305,15 @@ impl AgentiumApp {
                         .child(task.title.clone())
                         .into_any_element()
                 })
+                .children(task.status.clone().map(|status| {
+                    div()
+                        .flex_none()
+                        .max_w(relative(0.4))
+                        .truncate()
+                        .text_xs()
+                        .text_color(colors.text_muted)
+                        .child(status)
+                }))
                 .children(self.render_task_dot(
                     task_id,
                     "busy",
@@ -12947,6 +13023,7 @@ mod tests {
             worktrees: Vec::new(),
             archived: false,
             collapsed: false,
+            status: None,
             prs,
         }
     }

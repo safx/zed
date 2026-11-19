@@ -374,6 +374,9 @@ enum TaskAction {
         /// Output as JSON
         #[arg(long)]
         json: bool,
+        /// Also print the description board.json gives the task's status
+        #[arg(long)]
+        status_description: bool,
     },
     /// Add an issue to a task
     AddIssue {
@@ -1364,7 +1367,12 @@ fn run_task_action(action: TaskAction) -> anyhow::Result<()> {
             }
             Ok(())
         }
-        TaskAction::Info { task, update, json } => run_task_info(task.as_deref(), update, json),
+        TaskAction::Info {
+            task,
+            update,
+            json,
+            status_description,
+        } => run_task_info(task.as_deref(), update, json, status_description),
         TaskAction::New {
             title,
             issue,
@@ -1629,7 +1637,14 @@ fn short_uuid(id: uuid::Uuid) -> String {
 /// running instance, falls back to reading board.json / pr_cache.json
 /// directly; `--update` has no such fallback (there is nothing to write the
 /// fetch result's state into) and errors instead.
-fn run_task_info(task: Option<&str>, update: bool, json: bool) -> anyhow::Result<()> {
+/// The status description is left out unless asked for: it is written for
+/// the Task Coordinator, not for every agent that reads `task info`.
+fn run_task_info(
+    task: Option<&str>,
+    update: bool,
+    json: bool,
+    with_status_description: bool,
+) -> anyhow::Result<()> {
     use agentium::board;
     use anyhow::Context as _;
 
@@ -1640,7 +1655,7 @@ fn run_task_info(task: Option<&str>, update: bool, json: bool) -> anyhow::Result
     });
 
     match cli_request_if_running(request)? {
-        Some(response) => {
+        Some(mut response) => {
             let index: Option<usize> = serde_json::from_value(response["index"].clone())
                 .context("malformed index in Agentium's reply")?;
             let task: board::BoardTask = serde_json::from_value(response["task"].clone())
@@ -1655,11 +1670,20 @@ fn run_task_info(task: Option<&str>, update: bool, json: bool) -> anyhow::Result
             for warning in &warnings {
                 eprintln!("{warning}");
             }
+            let status_description: Option<String> =
+                serde_json::from_value(response["status_description"].clone())
+                    .context("malformed status description in Agentium's reply")?;
             if json {
+                if !with_status_description
+                    && let Some(object) = response.as_object_mut()
+                {
+                    object.remove("status_description");
+                }
                 println!("{}", serde_json::to_string_pretty(&response)?);
                 return Ok(());
             }
-            print_task_info(index, &task, &prs, update);
+            let status_description = status_description.filter(|_| with_status_description);
+            print_task_info(index, &task, status_description.as_deref(), &prs, update);
             Ok(())
         }
         None => {
@@ -1685,21 +1709,42 @@ fn run_task_info(task: Option<&str>, update: bool, json: bool) -> anyhow::Result
                     (key, cached_prs_for_path(&pr_cache, worktree))
                 })
                 .collect();
+            let status_description = task
+                .status
+                .as_deref()
+                .and_then(|name| board.status(name))
+                .and_then(|status| status.description.clone())
+                .filter(|_| with_status_description);
             if json {
-                let value = serde_json::json!({
+                let mut value = serde_json::json!({
                     "ok": true,
                     "index": index,
                     "task": task,
                     "prs": prs,
                     "warnings": Vec::<String>::new(),
                 });
+                if let Some(description) = &status_description {
+                    value["status_description"] = serde_json::json!(description);
+                }
                 println!("{}", serde_json::to_string_pretty(&value)?);
                 return Ok(());
             }
-            print_task_info(index, task, &prs, update);
+            print_task_info(index, task, status_description.as_deref(), &prs, update);
             Ok(())
         }
     }
+}
+
+fn task_status_text(status: Option<&str>, description: Option<&str>) -> Option<String> {
+    let mut text = format!("status: {}", status?);
+    for line in description.into_iter().flat_map(str::lines) {
+        text.push('\n');
+        if !line.is_empty() {
+            text.push_str("  ");
+            text.push_str(line);
+        }
+    }
+    Some(text)
 }
 
 /// Prints one `task_info` result: header, issues (already merged with fresh
@@ -1713,12 +1758,16 @@ fn run_task_info(task: Option<&str>, update: bool, json: bool) -> anyhow::Result
 fn print_task_info(
     index: Option<usize>,
     task: &agentium::board::BoardTask,
+    status_description: Option<&str>,
     prs: &HashMap<String, Vec<agentium::PrInfo>>,
     update: bool,
 ) {
     match index {
         Some(index) => println!("[{}] {}  ({})", index, task.title, short_uuid(task.id)),
         None => println!("{}  ({})", task.title, short_uuid(task.id)),
+    }
+    if let Some(status) = task_status_text(task.status.as_deref(), status_description) {
+        println!("{status}");
     }
 
     println!("issues:");
@@ -1999,9 +2048,33 @@ mod codex_acp_cli_tests {
 #[cfg(test)]
 mod task_action_tests {
     use agentium::board::BoardTask;
+    use clap::Parser as _;
     use std::path::PathBuf;
 
-    use super::path_is_inside_task_worktrees;
+    use super::{Args, Command, TaskAction, path_is_inside_task_worktrees, task_status_text};
+
+    #[test]
+    fn task_info_prints_the_status_description_only_when_asked() {
+        let parse = |args: &[&str]| match Args::try_parse_from(args) {
+            Ok(Args {
+                command:
+                    Some(Command::Task {
+                        action: TaskAction::Info { status_description, .. },
+                    }),
+                ..
+            }) => status_description,
+            _ => panic!("task info did not parse"),
+        };
+        assert!(!parse(&["agentium", "task", "info"]));
+        assert!(parse(&["agentium", "task", "info", "--task", "1", "--status-description"]));
+
+        assert_eq!(task_status_text(None, Some("Waiting for release")), None);
+        assert_eq!(task_status_text(Some("WfR"), None).as_deref(), Some("status: WfR"));
+        assert_eq!(
+            task_status_text(Some("WfR"), Some("Waiting for release.\n\nPropose nothing.")).as_deref(),
+            Some("status: WfR\n  Waiting for release.\n\n  Propose nothing.")
+        );
+    }
 
     fn task_with_worktrees(worktrees: Vec<PathBuf>) -> BoardTask {
         BoardTask {
@@ -2011,6 +2084,7 @@ mod task_action_tests {
             worktrees,
             archived: false,
             collapsed: false,
+            status: None,
             prs: Vec::new(),
         }
     }
