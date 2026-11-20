@@ -106,7 +106,7 @@ pub enum PaneContentType {
     GitGraph,
 }
 
-actions!(agentium, [NewClaudeCode, NewCodexAcp, ResumeCodexConversation, NewDiffView, NewBranchDiff, NewProjectSearch, NewGitStatus, NewFileBrowser, NewGitGraph, OpenNewItemMenu, OpenSplitMenu]);
+actions!(agentium, [NewClaudeCode, NewCodexAcp, ResumeCodexConversation, NewDiffView, NewBranchDiff, NewProjectSearch, NewGitStatus, NewFileBrowser, NewGitGraph, OpenNewItemMenu, OpenSplitMenu, MoveTaskUp, MoveTaskDown]);
 
 pub fn init_acp_host(cx: &mut App) {
     cx.set_global(agent_ui::AgentUiHost {
@@ -11651,6 +11651,16 @@ impl Render for AgentiumApp {
                 if let Some(task_id) = task_id {
                     this.select_task(task_id, window, cx);
                 }
+            }))
+            // Without a selected task the keys fall through to the
+            // terminal's own cmd-up/down binding.
+            .on_action(cx.listener(|this, _: &MoveTaskUp, _, cx| match this.selected_task {
+                Some(task_id) => this.move_task(task_id, true, cx),
+                None => cx.propagate(),
+            }))
+            .on_action(cx.listener(|this, _: &MoveTaskDown, _, cx| match this.selected_task {
+                Some(task_id) => this.move_task(task_id, false, cx),
+                None => cx.propagate(),
             }))
             // New-item actions reach here only when nothing inside an arena
             // handled them, i.e. while the sidebar or the overview column has
