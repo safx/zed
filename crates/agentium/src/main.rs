@@ -3457,6 +3457,14 @@ fn main() {
                         // the default keymap's Workspace-scoped binding cannot
                         // match while it has focus.
                         KeyBinding::new("ctrl-~", workspace::NewTerminal::default(), Some("Agentium")),
+                        // Terminal's own cmd-up/down (page scroll) is overridden
+                        // because agents run in terminals, where focus usually
+                        // is; shift-pageup/pagedown still scroll. Editor keeps
+                        // them for moving to its start and end.
+                        KeyBinding::new("cmd-up", agentium::MoveTaskUp, Some("Agentium")),
+                        KeyBinding::new("cmd-down", agentium::MoveTaskDown, Some("Agentium")),
+                        KeyBinding::new("cmd-up", agentium::MoveTaskUp, Some("Terminal")),
+                        KeyBinding::new("cmd-down", agentium::MoveTaskDown, Some("Terminal")),
                         KeyBinding::new("ctrl-[", workspace::ActivatePreviousPane, Some("Workspace")),
                         KeyBinding::new("ctrl-]", workspace::ActivateNextPane, Some("Workspace")),
                         KeyBinding::new("cmd-[", workspace::ActivatePreviousItem::default(), Some("Pane")),

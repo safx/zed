@@ -75,6 +75,7 @@ This feature is experimental. Automatic ACP Registry installation and remote Are
 | Shortcut | Action |
 |---|---|
 | `Cmd+1`...`Cmd+9` | Select task 1-9 and show its last active arena |
+| `Cmd+↑` / `Cmd+↓` | Move the selected task up / down in the sidebar (in a terminal too, where `Shift+PageUp` / `Shift+PageDown` still scroll; not in an editor) |
 | `Ctrl+[` / `Ctrl+]` | Previous / next pane |
 | `Cmd+[` / `Cmd+]` | Previous / next tab |
 | `Cmd+P` | File finder |
