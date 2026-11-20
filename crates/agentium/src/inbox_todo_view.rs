@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
@@ -606,6 +606,13 @@ pub(crate) struct InboxTodos {
     /// note starts over. Cleared once the item is Requested or the choice
     /// changes.
     delivered: HashMap<u64, (Option<String>, Vec<InboxAsker>)>,
+    /// Sessions that received Go for an item and still hold it: until they
+    /// close it, receive their next Go, or stop short. Not persisted, as the
+    /// session states it is read against are not.
+    holders: HashMap<u64, Vec<InboxAsker>>,
+    /// Requested items whose last holder stopped short (a cancelled turn, an
+    /// ended session) before closing them.
+    interrupted: HashSet<u64>,
     /// The file held legacy lists; their new ids are final only once
     /// `persist_migration` wrote them.
     migrated: bool,
@@ -634,6 +641,8 @@ impl InboxTodos {
             items: prune_done(items, Utc::now()),
             choices: HashMap::new(),
             delivered: HashMap::new(),
+            holders: HashMap::new(),
+            interrupted: HashSet::new(),
             migrated,
             path,
             writer: crate::SerialWriter::default(),
@@ -866,14 +875,90 @@ impl InboxTodos {
         if item.assigned.len() == before {
             anyhow::bail!("that session is not assigned to To do item #{todo_id}");
         }
-        if item.assigned.is_empty() {
+        let unassigned = item.assigned.is_empty();
+        if unassigned {
             // A request with nobody to carry it out waits for a new assignee.
             item.state = TodoState::Open;
         }
         item.updated_at = Utc::now();
+        self.release(todo_id, asker);
+        if unassigned {
+            self.interrupted.remove(&todo_id);
+        }
         self.persist(cx);
         cx.notify();
         Ok(())
+    }
+
+    /// Takes the request back without telling the agent: the item returns to
+    /// Assigned, and Go sends it again.
+    pub(crate) fn withdraw(&mut self, todo_id: u64, cx: &mut Context<Self>) -> anyhow::Result<()> {
+        let item = self.item_mut(todo_id)?;
+        anyhow::ensure!(
+            item.kind == InboxTodoKind::Proposal && item.state == TodoState::Requested,
+            "To do item #{todo_id} is not a requested proposal"
+        );
+        item.state = if item.assigned.is_empty() {
+            TodoState::Open
+        } else {
+            TodoState::Assigned
+        };
+        item.request = None;
+        item.updated_at = Utc::now();
+        self.holders.remove(&todo_id);
+        self.interrupted.remove(&todo_id);
+        self.persist(cx);
+        cx.notify();
+        Ok(())
+    }
+
+    pub(crate) fn holders(&self, todo_id: u64) -> &[InboxAsker] {
+        self.holders.get(&todo_id).map(Vec::as_slice).unwrap_or_default()
+    }
+
+    pub(crate) fn is_interrupted(&self, todo_id: u64) -> bool {
+        self.interrupted.contains(&todo_id)
+    }
+
+    /// The session's turn was cancelled or the session ended: it lets go of
+    /// what it held, and a Requested item nobody holds any longer is shown as
+    /// interrupted until it is sent again, withdrawn or closed.
+    pub(crate) fn session_stopped(&mut self, asker: &InboxAsker, cx: &mut Context<Self>) {
+        let held = self.held_by(asker);
+        if held.is_empty() {
+            return;
+        }
+        for todo_id in held {
+            if self.release(todo_id, asker)
+                && self
+                    .item(todo_id)
+                    .is_some_and(|item| item.state == TodoState::Requested)
+            {
+                self.interrupted.insert(todo_id);
+            }
+        }
+        cx.notify();
+    }
+
+    fn held_by(&self, asker: &InboxAsker) -> Vec<u64> {
+        self.holders
+            .iter()
+            .filter(|(_, askers)| askers.contains(asker))
+            .map(|(todo_id, _)| *todo_id)
+            .collect()
+    }
+
+    /// Whether `asker` was the item's last holder.
+    fn release(&mut self, todo_id: u64, asker: &InboxAsker) -> bool {
+        let Some(askers) = self.holders.get_mut(&todo_id) else {
+            return false;
+        };
+        askers.retain(|held| held != asker);
+        let released = askers.is_empty();
+        if released {
+            self.holders.remove(&todo_id);
+        }
+        released
     }
 
     /// Closes the item. A session must be assigned to it; the user may close
@@ -904,6 +989,8 @@ impl InboxTodos {
         });
         item.updated_at = now;
         self.choices.remove(&todo_id);
+        self.holders.remove(&todo_id);
+        self.interrupted.remove(&todo_id);
         self.persist(cx);
         cx.notify();
         Ok(())
@@ -1075,6 +1162,15 @@ impl InboxTodos {
             let body = with_from_line("Task Overview", &todo_request_message(&entries));
             match deliver(asker, &body, cx) {
                 Ok(()) => {
+                    // A session works on its latest Go; what it held before
+                    // stays Requested without being shown as worked on.
+                    for todo_id in self.held_by(asker) {
+                        self.release(todo_id, asker);
+                    }
+                    for todo_id in ids {
+                        self.holders.entry(*todo_id).or_default().push(asker.clone());
+                        self.interrupted.remove(todo_id);
+                    }
                     for todo_id in ids {
                         let note = note_for(*todo_id);
                         self.delivered
@@ -1215,6 +1311,43 @@ pub(crate) struct AssigneeRow {
     /// The card's status button, kept on the row: "Running", "Awaiting
     /// answer", … Click opens the agent's activity.
     pub(crate) status: &'static str,
+    /// In a turn: running, or waiting for permission.
+    pub(crate) busy: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ItemStatus {
+    Assigned,
+    Requested,
+    Working,
+    Interrupted,
+}
+
+impl ItemStatus {
+    fn label(self) -> &'static str {
+        match self {
+            ItemStatus::Assigned => "Assigned",
+            ItemStatus::Requested => "Requested",
+            ItemStatus::Working => "Working",
+            ItemStatus::Interrupted => "Interrupted",
+        }
+    }
+}
+
+/// What an open item's header says about it. A user task shows nothing: no
+/// agent works on it, so its request and its asker's state tell the user
+/// nothing about it.
+fn item_status(item: &TodoItem, working: bool, interrupted: bool) -> Option<ItemStatus> {
+    if item.kind == InboxTodoKind::UserTask {
+        return None;
+    }
+    match item.state {
+        TodoState::Open | TodoState::Done => None,
+        TodoState::Assigned => Some(ItemStatus::Assigned),
+        TodoState::Requested if working => Some(ItemStatus::Working),
+        TodoState::Requested if interrupted => Some(ItemStatus::Interrupted),
+        TodoState::Requested => Some(ItemStatus::Requested),
+    }
 }
 
 /// Claude Code tabs started for the item from Assign…: the wait for a
@@ -1525,7 +1658,9 @@ impl InboxTodoView {
                     .cursor_pointer()
                     .hover(|d| d.bg(colors.element_hover))
                     .tooltip(ui::Tooltip::text(tooltip))
-                    .child(div().size(gpui::px(8.0)).rounded_full().bg(dot_color))
+                    .when(editable, |row| {
+                        row.child(div().size(gpui::px(8.0)).rounded_full().bg(dot_color))
+                    })
                     .when_some(assignee.icon, |row, icon| {
                         row.child(Icon::new(icon).size(IconSize::XSmall))
                     })
@@ -1534,7 +1669,7 @@ impl InboxTodoView {
                             .when(assignee.state_color.is_none(), |d| d.text_color(colors.text_muted))
                             .child(assignee.label),
                     )
-                    .when(assignee.state_color.is_some(), |row| {
+                    .when(editable && assignee.state_color.is_some(), |row| {
                         row.child(
                             Button::new(
                                 SharedString::from(format!("todo-activity-{todo_id}-{index}")),
@@ -1661,12 +1796,13 @@ impl InboxTodoView {
                 this.toggle(todo_id, option, cx);
             }))
         });
-        let state_label = match item.state {
-            TodoState::Open => None,
-            TodoState::Assigned => Some("Assigned"),
-            TodoState::Requested => Some("Requested"),
-            TodoState::Done => Some("Done"),
-        };
+        let todos = self.todos.read(cx);
+        let holders = todos.holders(todo_id);
+        let working = self.assignees.get(&todo_id).is_some_and(|rows| {
+            rows.iter().any(|row| row.busy && holders.contains(&row.asker))
+        });
+        let status = item_status(item, working, todos.is_interrupted(todo_id));
+        let status_colors = cx.theme().status().clone();
         v_flex()
             .flex_shrink_0()
             .min_w_0()
@@ -1698,7 +1834,11 @@ impl InboxTodoView {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(colors.text_muted)
+                            .text_color(if status == Some(ItemStatus::Working) {
+                                colors.text_accent
+                            } else {
+                                colors.text_muted
+                            })
                             .child(format!("#{todo_id}")),
                     )
                     .child(
@@ -1707,8 +1847,13 @@ impl InboxTodoView {
                             .min_w_0()
                             .children(self.render_text(todo_id, ItemText::Title, &styles.open_title)),
                     )
-                    .when_some(state_label, |row, label| {
-                        row.child(div().text_xs().text_color(colors.text_muted).child(label))
+                    .when_some(status, |row, status| {
+                        let color = match status {
+                            ItemStatus::Working => colors.text_accent,
+                            ItemStatus::Interrupted => status_colors.warning,
+                            ItemStatus::Assigned | ItemStatus::Requested => colors.text_muted,
+                        };
+                        row.child(div().text_xs().text_color(color).child(status.label()))
                     })
                     .children(buttons),
             )
@@ -2094,7 +2239,7 @@ mod tests {
         TodoDraft, TodoItem, TodoOutcome, TodoScope, TodoState, acp_restore_outcome,
         advance_pending_restores, find_item_location, parse_todo_file, prune_done,
         record_restore_launch, send_button_label, todo_request_message, todo_restore_plan,
-        check_sort, todo_display_key,
+        check_sort, todo_display_key, ItemStatus, item_status,
     };
     use crate::InboxAsker;
     use crate::arena::Arena;
@@ -2385,6 +2530,118 @@ mod tests {
             let request = item.request.as_ref().unwrap();
             assert_eq!(request.note.as_deref(), Some("only on main"));
             assert_eq!(request.by, TodoCreator::Human);
+        });
+    }
+
+    fn send_go(todos: &Entity<InboxTodos>, ids: &[u64], cx: &mut TestAppContext) {
+        todos.update(cx, |todos, cx| {
+            for id in ids {
+                todos.set_choice(*id, Some(TodoChoice::Go), cx);
+            }
+            todos.send(ids, &HashMap::new(), |_, _, _| Ok(()), cx).unwrap();
+        });
+    }
+
+    #[gpui::test]
+    fn a_go_is_held_by_its_session_until_done_its_next_go_or_a_stop(cx: &mut TestAppContext) {
+        let todos = store(cx);
+        let mut next_id = 1;
+        let [first, second, third] = todos.update(cx, |todos, cx| {
+            ["Add tests", "Fix flake", "Open a PR"].map(|title| {
+                let id = todos.add(draft(InboxTodoKind::Proposal, title, None), &mut next_id, cx).unwrap();
+                todos.assign(id, assignee("s1", None), cx).unwrap();
+                id
+            })
+        });
+
+        send_go(&todos, &[first, second], cx);
+        todos.read_with(cx, |todos, _| {
+            assert_eq!(todos.holders(first), [claude("s1")]);
+            assert_eq!(todos.holders(second), [claude("s1")]);
+        });
+
+        // The next Go moves the session on without interrupting anything.
+        send_go(&todos, &[third], cx);
+        todos.update(cx, |todos, cx| {
+            assert!(todos.holders(first).is_empty());
+            assert_eq!(todos.holders(third), [claude("s1")]);
+            todos.session_stopped(&claude("s2"), cx);
+            assert_eq!(todos.holders(third), [claude("s1")]);
+            todos.session_stopped(&claude("s1"), cx);
+            assert!(todos.holders(third).is_empty());
+            assert!(todos.is_interrupted(third));
+            assert!(!todos.is_interrupted(first));
+            assert_eq!(todos.item(third).unwrap().state, TodoState::Requested);
+        });
+
+        send_go(&todos, &[third], cx);
+        todos.update(cx, |todos, cx| {
+            assert!(!todos.is_interrupted(third));
+            assert_eq!(todos.holders(third), [claude("s1")]);
+            todos
+                .done(third, TodoCreator::Session { asker: claude("s1") }, TodoOutcome::Completed, None, cx)
+                .unwrap();
+            assert!(todos.holders(third).is_empty());
+            todos.session_stopped(&claude("s1"), cx);
+            assert!(!todos.is_interrupted(third));
+        });
+    }
+
+    #[gpui::test]
+    fn withdrawing_returns_a_requested_proposal_to_assigned(cx: &mut TestAppContext) {
+        let todos = store(cx);
+        let mut next_id = 1;
+        let (proposal, user_task) = todos.update(cx, |todos, cx| {
+            let proposal = todos.add(draft(InboxTodoKind::Proposal, "Add tests", None), &mut next_id, cx).unwrap();
+            todos.assign(proposal, assignee("s1", None), cx).unwrap();
+            let user_task = todos
+                .add(session_draft(InboxTodoKind::UserTask, "Push the branch", "s1", false), &mut next_id, cx)
+                .unwrap();
+            todos.set_choice(proposal, Some(TodoChoice::Go), cx);
+            todos
+                .send(&[proposal], &HashMap::from([(proposal, "only on main".to_string())]), |_, _, _| Ok(()), cx)
+                .unwrap();
+            todos.session_stopped(&claude("s1"), cx);
+            (proposal, user_task)
+        });
+
+        todos.update(cx, |todos, cx| {
+            todos.withdraw(proposal, cx).unwrap();
+            let item = todos.item(proposal).unwrap();
+            assert_eq!(item.state, TodoState::Assigned);
+            assert!(item.request.is_none());
+            assert_eq!(item.assigned.len(), 1);
+            assert!(!todos.is_interrupted(proposal));
+            assert!(todos.withdraw(proposal, cx).is_err(), "nothing left to withdraw");
+            assert_eq!(todos.item(user_task).unwrap().state, TodoState::Requested);
+            assert!(todos.withdraw(user_task, cx).is_err(), "a user task is never sent to an agent");
+        });
+    }
+
+    #[gpui::test]
+    fn only_a_proposal_shows_whether_it_is_requested_worked_on_or_interrupted(cx: &mut TestAppContext) {
+        let todos = store(cx);
+        let mut next_id = 1;
+        todos.update(cx, |todos, cx| {
+            let open = todos.add(draft(InboxTodoKind::Proposal, "Open", None), &mut next_id, cx).unwrap();
+            let assigned = todos.add(draft(InboxTodoKind::Proposal, "Assigned", None), &mut next_id, cx).unwrap();
+            todos.assign(assigned, assignee("s1", None), cx).unwrap();
+            let requested = todos
+                .add(session_draft(InboxTodoKind::Proposal, "Requested", "s1", false), &mut next_id, cx)
+                .unwrap();
+            let user_task = todos
+                .add(session_draft(InboxTodoKind::UserTask, "Push", "s1", false), &mut next_id, cx)
+                .unwrap();
+            let status = |id: u64, working: bool, interrupted: bool| {
+                item_status(todos.item(id).unwrap(), working, interrupted)
+            };
+            assert_eq!(status(open, false, false), None);
+            assert_eq!(status(assigned, false, false), Some(ItemStatus::Assigned));
+            assert_eq!(status(requested, false, false), Some(ItemStatus::Requested));
+            assert_eq!(status(requested, true, false), Some(ItemStatus::Working));
+            assert_eq!(status(requested, false, true), Some(ItemStatus::Interrupted));
+            assert_eq!(todos.item(user_task).unwrap().state, TodoState::Requested);
+            assert_eq!(status(user_task, true, false), None);
         });
     }
 

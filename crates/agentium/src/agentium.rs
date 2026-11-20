@@ -1510,6 +1510,8 @@ pub struct AgentiumApp {
     issue_input_editor: Entity<Editor>,
     issue_input_error: Option<SharedString>,
     board_cache: BoardCache,
+    /// Cancelled turns counted per Codex ACP tab at the last sync.
+    acp_cancelled_turns: HashMap<Uuid, u64>,
     #[cfg(target_os = "macos")]
     caffeinate_absent_since: HashMap<String, Instant>,
     #[cfg(target_os = "macos")]
@@ -1732,6 +1734,7 @@ impl AgentiumApp {
                 let should_stop = this
                     .update(cx, |this, cx| {
                         let mut changed = false;
+                        let mut stopped = Vec::new();
                         for (session_id, alive, has_caffeinate) in &results {
                             let is_active = this
                                 .claude_sessions
@@ -1757,6 +1760,7 @@ impl AgentiumApp {
                                 // close, crash) where SessionEnd doesn't fire.
                                 if this.claude_sessions.remove(session_id).is_some() {
                                     changed = true;
+                                    stopped.push(session_id.clone());
                                 }
                                 this.caffeinate_absent_since.remove(session_id);
                             } else if *has_caffeinate {
@@ -1773,11 +1777,18 @@ impl AgentiumApp {
                                     {
                                         session.state = ClaudeSessionState::Idle;
                                         changed = true;
+                                        stopped.push(session_id.clone());
                                     }
                                     this.caffeinate_absent_since
                                         .remove(session_id);
                                 }
                             }
+                        }
+                        for session_id in stopped {
+                            this.release_todos_of(
+                                &InboxAsker::ClaudeSession { session_id },
+                                cx,
+                            );
                         }
 
                         if changed {
@@ -1943,6 +1954,7 @@ impl AgentiumApp {
             issue_input_editor,
             issue_input_error: None,
             board_cache: BoardCache::default(),
+            acp_cancelled_turns: HashMap::new(),
             #[cfg(target_os = "macos")]
             caffeinate_absent_since: HashMap::new(),
             #[cfg(target_os = "macos")]
@@ -2027,6 +2039,7 @@ impl AgentiumApp {
                         // Records ACP completions and failures while nothing
                         // renders (e.g. Agentium in the background).
                         this.sync_inbox_completions(cx);
+                        this.sync_acp_cancellations(cx);
                     }
                     ArenaEvent::ActiveItemChanged => cx.notify(),
                     // Claude session clearing routes through AgentiumApp because
@@ -3547,11 +3560,51 @@ impl AgentiumApp {
 
     pub fn handle_claude_session_end(&mut self, session_id: &str, cx: &mut Context<Self>) {
         self.drop_inbox_permissions(session_id);
+        self.release_todos_of(
+            &InboxAsker::ClaudeSession {
+                session_id: session_id.to_string(),
+            },
+            cx,
+        );
         if self.claude_sessions.remove(session_id).is_some() {
             self.caffeinate_absent_since.remove(session_id);
             self.sync_session_derived_state();
             self.notify_all_panes(cx);
             cx.notify();
+        }
+    }
+
+    /// The session's turn was cancelled or the session ended: the To do items
+    /// it received with Go are no longer being worked on.
+    fn release_todos_of(&mut self, asker: &InboxAsker, cx: &mut Context<Self>) {
+        self.inbox_todos
+            .update(cx, |todos, cx| todos.session_stopped(asker, cx));
+    }
+
+    /// A count rather than the tab's state: the tab may be running again by
+    /// the time this sees it.
+    fn sync_acp_cancellations(&mut self, cx: &mut Context<Self>) {
+        let mut stopped = Vec::new();
+        for arena in &self.arenas {
+            for pane in arena.read(cx).center.panes() {
+                for view in pane.read(cx).items_of_type::<codex_acp_view::CodexAcpView>() {
+                    let view = view.read(cx);
+                    let Some(saved) = view.saved_tab() else {
+                        continue;
+                    };
+                    let cancelled = view.cancelled_turns();
+                    let seen = self
+                        .acp_cancelled_turns
+                        .insert(saved.id, cancelled)
+                        .unwrap_or(0);
+                    if cancelled > seen {
+                        stopped.push(InboxAsker::CodexAcp { saved_id: saved.id });
+                    }
+                }
+            }
+        }
+        for asker in stopped {
+            self.release_todos_of(&asker, cx);
         }
     }
 
@@ -6585,7 +6638,29 @@ impl AgentiumApp {
     ) {
         let this = cx.entity();
         self.badge_menu.take();
+        let withdrawable = self.inbox_todos.read(cx).item(todo_id).is_some_and(|item| {
+            item.kind == InboxTodoKind::Proposal
+                && item.state == TodoState::Requested
+        });
         let context_menu = ContextMenu::build(window, cx, |menu, window, _| {
+            let menu = if withdrawable {
+                let view = view.clone();
+                menu.entry(
+                    "Withdraw Request",
+                    None,
+                    window.handler_for(&this, move |this, _window, cx| {
+                        let result = this
+                            .inbox_todos
+                            .update(cx, |todos, cx| todos.withdraw(todo_id, cx));
+                        if let Err(error) = result {
+                            view.update(cx, |view, cx| view.set_error(Some(format!("{error:#}")), cx))
+                                .log_err();
+                        }
+                    }),
+                )
+            } else {
+                menu
+            };
             menu.entry(
                 if aside { "Back to Task" } else { "Move to Off Task" },
                 None,
@@ -9985,7 +10060,7 @@ impl AgentiumApp {
                 let live = self
                     .tab_for_asker(&assignee.asker, cx)
                     .and_then(|tab| Some((tab.arena.upgrade()?, tab.item.upgrade()?)));
-                let (label, state_color, state_label, status) = match live {
+                let (label, state_color, state_label, status, busy) = match live {
                     Some((arena, tab)) => {
                         let info = self.tab_info(tab.as_ref(), &arena, cx);
                         let (color, label) = match info.state {
@@ -10012,13 +10087,15 @@ impl AgentiumApp {
                                 _ => "Idle",
                             }
                         };
-                        (info.title, Some(color), label, status)
+                        let busy = matches!(info.state, Some("running" | "permission"));
+                        (info.title, Some(color), label, status, busy)
                     }
                     None => (
                         format!("{} · {}", self.assignee_label(assignee, cx), assignee.arena_name),
                         None,
                         "closed",
                         "Closed",
+                        false,
                     ),
                 };
                 entries.push(inbox_todo_view::AssigneeRow {
@@ -10030,6 +10107,7 @@ impl AgentiumApp {
                     restoring: restoring.as_ref() == Some(&assignee.asker),
                     error: error.clone().filter(|_| restoring.is_none()),
                     status,
+                    busy,
                 });
             }
             rows.insert(item.id, entries);
