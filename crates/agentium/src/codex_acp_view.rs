@@ -91,6 +91,7 @@ pub(crate) struct CodexAcpView {
     warning: Arc<Mutex<Option<String>>>,
     state: CodexAcpState,
     finished_turns: u64,
+    cancelled_turns: u64,
     generation: u64,
     active_generation: Option<u64>,
     thread_id: Option<EntityId>,
@@ -325,6 +326,7 @@ impl CodexAcpView {
             warning,
             state: CodexAcpState::Idle,
             finished_turns: 0,
+            cancelled_turns: 0,
             generation: 0,
             active_generation: None,
             thread_id: None,
@@ -431,6 +433,12 @@ impl CodexAcpView {
     /// turn apart from the one they already saw.
     pub(crate) fn finished_turns(&self) -> u64 {
         self.finished_turns
+    }
+
+    /// Counts turns the user stopped, which end Idle like an acknowledged
+    /// completion and so cannot be told from one by the state alone.
+    pub(crate) fn cancelled_turns(&self) -> u64 {
+        self.cancelled_turns
     }
 
     fn set_state(&mut self, state: CodexAcpState) {
@@ -550,6 +558,7 @@ impl CodexAcpView {
                 {
                     CodexAcpState::Error
                 } else if matches!(stop_reason, Some(acp_v2::StopReason::Cancelled)) {
+                    self.cancelled_turns += 1;
                     CodexAcpState::Idle
                 } else if self.state != CodexAcpState::Error {
                     CodexAcpState::Completed
@@ -2101,6 +2110,38 @@ mod tests {
             readiness(&view, cx),
             ExternalMessageReadiness::Wait("The conversation has an unsent draft".into())
         );
+    }
+
+    #[gpui::test]
+    async fn codex_acp_counts_a_cancelled_turn_apart_from_a_finished_one(cx: &mut TestAppContext) {
+        let (project, workspace, cx) = setup(cx).await;
+        let view = fake_tab(FakeAcpAgentServer::new(), "/arena", project, &workspace, cx);
+        cx.run_until_parked();
+        let thread = thread(&view, cx);
+        thread
+            .update(cx, |thread, cx| thread.send_raw("hello", cx))
+            .await
+            .expect("send prompt");
+        cx.run_until_parked();
+        let generation = thread.read_with(cx, |thread, _| thread.activity_generation());
+        view.update(cx, |view, cx| {
+            let finished = view.finished_turns();
+            let cancelled = view.cancelled_turns();
+            view.state = CodexAcpState::Running;
+            view.active_generation = Some(generation);
+            view.handle_thread_event(
+                thread,
+                &AcpThreadEvent::Stopped {
+                    activity_generation: generation,
+                    activity_duration: None,
+                    stop_reason: Some(acp_v2::StopReason::Cancelled),
+                },
+                cx,
+            );
+            assert_eq!(view.state, CodexAcpState::Idle);
+            assert_eq!(view.cancelled_turns(), cancelled + 1);
+            assert_eq!(view.finished_turns(), finished);
+        });
     }
 
     #[gpui::test]
