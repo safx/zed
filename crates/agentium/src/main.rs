@@ -1820,10 +1820,7 @@ fn print_task_info(
             );
 
             for pr in cached_prs_for_path(prs, path) {
-                let linked = task
-                    .prs
-                    .iter()
-                    .any(|reference| reference.html_url() == *pr.html_url);
+                let linked = task.prs.iter().any(|reference| pr.is_reference(reference));
                 println!(
                     "    {}  #{}  {}  {}  {}{}",
                     provider_label(pr.provider),

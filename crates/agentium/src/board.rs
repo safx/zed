@@ -167,6 +167,23 @@ impl PrRef {
         }
     }
 
+    /// Compared instead of the derived `PartialEq`: GitHub repository names
+    /// are case-insensitive, and the same PR can be named in either case by a
+    /// pasted URL and by an origin remote.
+    pub fn key(&self) -> String {
+        match self {
+            PrRef::GitHub { repo, number } => {
+                format!("github:{}#{number}", repo.to_ascii_lowercase())
+            }
+            PrRef::Backlog {
+                web_host,
+                project,
+                repo,
+                number,
+            } => format!("backlog:{web_host}/{project}/{repo}#{number}"),
+        }
+    }
+
     pub fn html_url(&self) -> String {
         match self {
             PrRef::GitHub { repo, number } => format!("https://github.com/{repo}/pull/{number}"),
@@ -841,6 +858,17 @@ mod tests {
             .apply(TaskCommand::AddPr { task_id, pr })
             .unwrap();
         assert_eq!(board.tasks[0].prs.len(), 1);
+    }
+
+    #[test]
+    fn pr_ref_key_ignores_github_repository_case_only() {
+        let github = |repo: &str, number| PrRef::GitHub {
+            repo: repo.to_string(),
+            number,
+        };
+        assert_eq!(github("Owner/Repo", 1).key(), github("owner/repo", 1).key());
+        assert_ne!(github("owner/repo", 1).key(), github("owner/repo", 2).key());
+        assert_ne!(github("owner/repo", 1).key(), github("owner/other", 1).key());
     }
 
     #[test]

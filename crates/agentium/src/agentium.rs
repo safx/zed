@@ -1145,6 +1145,30 @@ pub struct PrInfo {
     pub reviews: Vec<ReviewEntry>,
     pub base_ref: SharedString,
     pub provider: PrProvider,
+    /// Matched against `BoardTask::prs` instead of `html_url`: GitHub
+    /// answers with a renamed repository's new name, while the origin, and
+    /// so every reference made from it, keeps the old one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<board::PrRef>,
+    #[serde(default)]
+    pub head_ref: SharedString,
+}
+
+impl PrInfo {
+    /// Entries cached before `reference` existed fall back to the URL.
+    pub fn is_reference(&self, reference: &board::PrRef) -> bool {
+        match &self.reference {
+            Some(own) => own.key() == reference.key(),
+            None => *self.html_url == reference.html_url(),
+        }
+    }
+
+    fn is_same_pr(&self, other: &PrInfo) -> bool {
+        match (&self.reference, &other.reference) {
+            (Some(own), Some(other)) => own.key() == other.key(),
+            _ => self.html_url == other.html_url,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1417,6 +1441,15 @@ pub struct AgentiumApp {
     // instance running. Loaded once at startup; see `apply_pr_fetch_result`.
     pr_cache: HashMap<String, Vec<PrInfo>>,
     _pr_cache_write_task: Option<Task<()>>,
+    /// The last fetched value of each PR in some task's `prs`, keyed by
+    /// `PrRef::key`. `pr_cache` cannot serve them: it holds only what the
+    /// last fetch of a worktree returned, and a task can keep PRs no
+    /// worktree of it fetches anymore.
+    pr_ref_cache: HashMap<String, PrInfo>,
+    _pr_ref_cache_write_task: Option<Task<()>>,
+    github_viewer: Option<String>,
+    // Space host -> id of the user `bee` is authenticated as there.
+    backlog_viewer_ids: HashMap<String, u64>,
     board: board::Board,
     _board_write_task: Option<Task<()>>,
     bee_available: bool,
@@ -1872,6 +1905,10 @@ impl AgentiumApp {
             _inbox_completions_write_task: None,
             pr_cache: load_pr_cache(),
             _pr_cache_write_task: None,
+            pr_ref_cache: load_pr_ref_cache(),
+            _pr_ref_cache_write_task: None,
+            github_viewer: None,
+            backlog_viewer_ids: HashMap::new(),
             board,
             _board_write_task: None,
             bee_available: false,
@@ -2357,7 +2394,17 @@ impl AgentiumApp {
             .position(|arena| arena.entity_id() == entity_id)
             .map(|index| self.tasks_containing_arena(index, cx))
             .unwrap_or_default();
-        self.pr_fetch_context_for_tasks(&task_ids)
+        let mut context = self.pr_fetch_context_for_tasks(&task_ids);
+        // Only polling reuses them: the overview's refresh button is how a
+        // merged PR is fetched again.
+        context.merged_prs = context
+            .task_pr_refs
+            .iter()
+            .filter_map(|reference| self.pr_ref_cache.get(&reference.key()))
+            .filter(|pr| pr.status == PrStatus::Merged)
+            .cloned()
+            .collect();
+        context
     }
 
     /// Same as `pr_fetch_context`, but for an explicit set of task ids rather
@@ -2378,6 +2425,9 @@ impl AgentiumApp {
             task_pr_refs,
             known_issue_ids: self.backlog_issue_ids.clone(),
             failed_issue_keys: self.failed_backlog_issue_keys.clone(),
+            github_viewer: self.github_viewer.clone(),
+            backlog_viewer_ids: self.backlog_viewer_ids.clone(),
+            merged_prs: Vec::new(),
         }
     }
 
@@ -2461,10 +2511,14 @@ impl AgentiumApp {
     ) -> bool {
         self.pr_last_checked.insert(entity_id, Instant::now());
         match result {
-            Ok(outcome) => {
-                self.backlog_issue_ids.extend(outcome.resolved_backlog_ids);
-                self.failed_backlog_issue_keys
-                    .extend(outcome.failed_backlog_keys);
+            Ok(mut outcome) => {
+                let task_ids = self
+                    .arenas
+                    .iter()
+                    .position(|arena| arena.entity_id() == entity_id)
+                    .map(|index| tasks_sharing_arena(&self.board_cache.task_worktrees, index))
+                    .unwrap_or_default();
+                self.absorb_pr_fetch_outcome(&task_ids, &mut outcome, cx);
                 if outcome.prs.is_empty() {
                     self.pr_info.remove(&entity_id);
                 } else {
@@ -2494,7 +2548,12 @@ impl AgentiumApp {
                     // `save_pr_session_mapping`'s own lookup would also fail.
                     if self.pr_dirty.contains(&entity_id) {
                         if let Some(path) = canonical_path {
-                            self.save_pr_session_mapping_at(entity_id, path, cx);
+                            self.save_pr_session_mapping_at(
+                                entity_id,
+                                path,
+                                outcome.branch.as_deref(),
+                                cx,
+                            );
                         }
                     }
                 }
@@ -2517,6 +2576,114 @@ impl AgentiumApp {
 
         cx.notify();
         changed
+    }
+
+    /// Takes in what a PR fetch learned besides the worktree's PR list: the
+    /// Backlog id caches, viewer identities, the viewer's own PRs found from
+    /// the branch, which are recorded on `task_ids` (see
+    /// `recording_targets`), and the latest values of the tasks' PRs.
+    fn absorb_pr_fetch_outcome(
+        &mut self,
+        task_ids: &[Uuid],
+        outcome: &mut PrFetchOutcome,
+        cx: &mut Context<Self>,
+    ) {
+        self.backlog_issue_ids
+            .extend(outcome.resolved_backlog_ids.drain(..));
+        self.failed_backlog_issue_keys
+            .extend(outcome.failed_backlog_keys.drain(..));
+        if let Some(login) = outcome.github_viewer.take() {
+            self.github_viewer = Some(login);
+        }
+        if let Some((web_host, id)) = outcome.backlog_viewer.take() {
+            self.backlog_viewer_ids.insert(web_host, id);
+        }
+        // `board_changed` is not used: it canonicalizes paths, which
+        // `task_info --update`'s apply stage must not do, and the board
+        // cache does not depend on `prs`.
+        if self.record_own_branch_prs(task_ids, outcome) {
+            self.persist_board(cx);
+        }
+        if self.update_pr_ref_cache(&outcome.prs) {
+            self.persist_pr_ref_cache(cx);
+        }
+    }
+
+    fn record_own_branch_prs(&mut self, task_ids: &[Uuid], outcome: &PrFetchOutcome) -> bool {
+        let candidates: Vec<(Uuid, Vec<String>)> = task_ids
+            .iter()
+            .filter_map(|task_id| {
+                let task = self
+                    .board
+                    .active_tasks()
+                    .find(|task| task.id == *task_id)?;
+                let issue_keys = task
+                    .issues
+                    .iter()
+                    .filter_map(|issue| match &issue.reference {
+                        board::IssueRef::Backlog { issue_key } => Some(issue_key.clone()),
+                        board::IssueRef::GitHub { .. } => None,
+                    })
+                    .collect();
+                Some((task.id, issue_keys))
+            })
+            .collect();
+        let mut changed = false;
+        for pr in outcome
+            .prs
+            .iter()
+            .filter(|pr| outcome.own_branch_prs.contains(&pr.number))
+        {
+            let Some(reference) = &pr.reference else {
+                continue;
+            };
+            for task_id in recording_targets(&candidates, outcome.branch.as_deref(), &pr.title) {
+                if let Ok(task) = self.board.task_mut(task_id)
+                    && !task.prs.iter().any(|linked| linked.key() == reference.key())
+                {
+                    task.prs.push(reference.clone());
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    /// Stores `prs` that some task links and drops entries no task links
+    /// anymore. Returns whether anything changed.
+    fn update_pr_ref_cache(&mut self, prs: &[PrInfo]) -> bool {
+        let linked: HashSet<String> = self
+            .board
+            .tasks
+            .iter()
+            .flat_map(|task| &task.prs)
+            .map(|reference| reference.key())
+            .collect();
+        let mut changed = false;
+        for pr in prs {
+            let Some(key) = pr.reference.as_ref().map(|reference| reference.key()) else {
+                continue;
+            };
+            if linked.contains(&key) && self.pr_ref_cache.get(&key) != Some(pr) {
+                self.pr_ref_cache.insert(key, pr.clone());
+                changed = true;
+            }
+        }
+        let cached = self.pr_ref_cache.len();
+        self.pr_ref_cache.retain(|key, _| linked.contains(key));
+        changed || self.pr_ref_cache.len() != cached
+    }
+
+    /// Same chaining as `persist_pr_cache`.
+    fn persist_pr_ref_cache(&mut self, cx: &mut Context<Self>) {
+        let previous = self._pr_ref_cache_write_task.take();
+        let snapshot = self.pr_ref_cache.clone();
+        self._pr_ref_cache_write_task = Some(cx.background_spawn(async move {
+            if let Some(previous) = previous {
+                previous.await;
+            }
+            write_pr_ref_cache(&snapshot).log_err();
+        }));
     }
 
     /// Inserts or removes `pr_cache`'s entry for `path`, without touching
@@ -2555,12 +2722,11 @@ impl AgentiumApp {
     fn apply_detached_pr_fetch(
         &mut self,
         path: String,
-        outcome: PrFetchOutcome,
+        task_ids: &[Uuid],
+        mut outcome: PrFetchOutcome,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.backlog_issue_ids.extend(outcome.resolved_backlog_ids);
-        self.failed_backlog_issue_keys
-            .extend(outcome.failed_backlog_keys);
+        self.absorb_pr_fetch_outcome(task_ids, &mut outcome, cx);
         let changed = self.update_pr_cache(path, (!outcome.prs.is_empty()).then_some(outcome.prs));
         cx.notify();
         changed
@@ -5621,6 +5787,7 @@ impl AgentiumApp {
         struct WorktreeFetch {
             path: PathBuf,
             entity_id: Option<EntityId>,
+            task_ids: Vec<Uuid>,
             context: PrFetchContext,
         }
 
@@ -5638,6 +5805,7 @@ impl AgentiumApp {
                         path: worktree.clone(),
                         entity_id: Some(entity_id),
                         context: self.pr_fetch_context_for_tasks(&shared_ids),
+                        task_ids: shared_ids,
                     });
                 }
                 WorktreeRow::Closed { .. } => {
@@ -5651,6 +5819,7 @@ impl AgentiumApp {
                         path: worktree.clone(),
                         entity_id: None,
                         context: self.pr_fetch_context_for_tasks(&shared_ids),
+                        task_ids: shared_ids,
                     });
                 }
             }
@@ -5671,7 +5840,7 @@ impl AgentiumApp {
                                     .to_string_lossy()
                                     .to_string();
                                 let result = fetch_pr_list(&fetch.path, fetch.context).await;
-                                (canonical_path, fetch.entity_id, result)
+                                (canonical_path, fetch.entity_id, fetch.task_ids, result)
                             }
                         }));
                     let issue_fetch =
@@ -5685,18 +5854,16 @@ impl AgentiumApp {
 
             this.update(cx, |this, cx| {
                 let mut pr_cache_changed = false;
-                for (path, entity_id, result) in pr_results {
+                for (path, entity_id, task_ids, result) in pr_results {
                     match result {
                         Err(error) => {
                             warnings.push(format!("failed to fetch PRs for {path}: {error:#}"));
                         }
-                        Ok(outcome) if !outcome.failures.is_empty() => {
+                        Ok(mut outcome) if !outcome.failures.is_empty() => {
                             for failure in &outcome.failures {
                                 warnings.push(format!("failed to fetch PRs for {path}: {failure}"));
                             }
-                            this.backlog_issue_ids.extend(outcome.resolved_backlog_ids);
-                            this.failed_backlog_issue_keys
-                                .extend(outcome.failed_backlog_keys);
+                            this.absorb_pr_fetch_outcome(&task_ids, &mut outcome, cx);
                         }
                         Ok(outcome) => {
                             // An arena that closed while its fetch was in flight
@@ -5710,7 +5877,9 @@ impl AgentiumApp {
                                     Ok(outcome),
                                     cx,
                                 ),
-                                None => this.apply_detached_pr_fetch(path, outcome, cx),
+                                None => {
+                                    this.apply_detached_pr_fetch(path, &task_ids, outcome, cx)
+                                }
                             };
                             if changed {
                                 pr_cache_changed = true;
@@ -5870,27 +6039,40 @@ impl AgentiumApp {
         let Some(working_dir) = working_dir else {
             return;
         };
+        let branch = self
+            .arena_git_info(&working_dir, cx)
+            .and_then(|info| info.branch);
         let project_path = std::fs::canonicalize(&working_dir)
             .unwrap_or(working_dir)
             .to_string_lossy()
             .to_string();
-        self.save_pr_session_mapping_at(entity_id, &project_path, cx);
+        self.save_pr_session_mapping_at(entity_id, &project_path, branch.as_deref(), cx);
     }
 
     /// Same as `save_pr_session_mapping`, but takes the arena's canonical
     /// working-directory path (the pr.json project key) as an argument
     /// instead of recomputing it via `canonicalize` on the caller's thread.
     /// See `apply_pr_fetch_result_without_persist_at`.
+    /// Only PRs whose head is `branch` are mapped: `pr_info` also holds the
+    /// task's PRs from earlier branches, which these sessions did not work on.
     fn save_pr_session_mapping_at(
         &mut self,
         entity_id: EntityId,
         project_path: &str,
+        branch: Option<&str>,
         cx: &mut Context<Self>,
     ) {
         let Some(prs) = self.pr_info.get(&entity_id) else {
             return;
         };
-        let pr_numbers: Vec<u32> = prs.iter().map(|pr| pr.number).collect();
+        let pr_numbers: Vec<u32> = prs
+            .iter()
+            .filter(|pr| branch.is_some_and(|branch| *pr.head_ref == *branch))
+            .map(|pr| pr.number)
+            .collect();
+        if pr_numbers.is_empty() {
+            return;
+        }
 
         let session_ids = self.session_ids_for_arena(entity_id, cx);
         if session_ids.is_empty() {
@@ -5965,13 +6147,13 @@ impl AgentiumApp {
         }
     }
 
-    /// Which task, if any, manually linked the PR at `html_url` to the arena at
-    /// `arena_index`. Render-path helper: reads the board cache only, never the
+    /// Which task, if any, of those containing the arena at `arena_index`
+    /// links `pr`. Render-path helper: reads the board cache only, never the
     /// filesystem.
     fn manual_pr_link_for_arena(
         &self,
         arena_index: usize,
-        html_url: &str,
+        pr: &PrInfo,
     ) -> Option<(Uuid, board::PrRef)> {
         self.board_cache
             .task_worktrees
@@ -5986,7 +6168,7 @@ impl AgentiumApp {
                 let task = self.board.tasks.iter().find(|task| task.id == *task_id)?;
                 task.prs
                     .iter()
-                    .find(|reference| reference.html_url() == html_url)
+                    .find(|reference| pr.is_reference(reference))
                     .map(|reference| (*task_id, reference.clone()))
             })
     }
@@ -7768,6 +7950,66 @@ pub fn write_pr_cache(cache: &HashMap<String, Vec<PrInfo>>) -> anyhow::Result<()
     Ok(())
 }
 
+/// The tasks, of those containing a worktree, that record the viewer's own
+/// PR found from its branch: the only one, or else those whose Backlog
+/// issue key the branch or the PR title mentions. A worktree several tasks
+/// share is often a checkout reused across them, so its PR is not assumed
+/// to belong to all of them.
+fn recording_targets(
+    tasks: &[(Uuid, Vec<String>)],
+    branch: Option<&str>,
+    title: &str,
+) -> Vec<Uuid> {
+    if let [(task_id, _)] = tasks {
+        return vec![*task_id];
+    }
+    tasks
+        .iter()
+        .filter(|(_, issue_keys)| {
+            issue_keys.iter().any(|key| {
+                branch.is_some_and(|branch| mentions_issue_key(branch, key))
+                    || mentions_issue_key(title, key)
+            })
+        })
+        .map(|(task_id, _)| *task_id)
+        .collect()
+}
+
+/// Whether `text` contains `key` as a whole key: `BLG-1` is in
+/// `fix/BLG-1-typo` but not in `BLG-12` or `XBLG-1`.
+fn mentions_issue_key(text: &str, key: &str) -> bool {
+    text.match_indices(key).any(|(start, _)| {
+        let before = text[..start].chars().next_back();
+        let after = text[start + key.len()..].chars().next();
+        !before.is_some_and(|character| character.is_ascii_alphanumeric() || character == '_')
+            && !after.is_some_and(|character| character.is_ascii_digit())
+    })
+}
+
+/// `pr_ref_cache`, in a file of its own: `pr_cache.json`'s top level is
+/// the worktree map that `agentium task info` reads without the app.
+fn load_pr_ref_cache() -> HashMap<String, PrInfo> {
+    let path = paths::data_dir().join("pr_refs.json");
+    match std::fs::read_to_string(&path) {
+        Ok(content) => serde_json::from_str(&content)
+            .map_err(|error| anyhow::anyhow!("Failed to parse {}: {error}", path.display()))
+            .log_err()
+            .unwrap_or_default(),
+        Err(_) => HashMap::new(),
+    }
+}
+
+fn write_pr_ref_cache(cache: &HashMap<String, PrInfo>) -> anyhow::Result<()> {
+    let path = paths::data_dir().join("pr_refs.json");
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp_path = path.with_extension("json.tmp");
+    std::fs::write(&tmp_path, serde_json::to_string_pretty(cache)?)?;
+    std::fs::rename(&tmp_path, &path)?;
+    Ok(())
+}
+
 /// The ids of every task with a `Live { arena_index }` row in
 /// `task_worktrees`. Pure over the board cache so it can be unit tested
 /// without an `AgentiumApp`.
@@ -7825,6 +8067,14 @@ pub struct PrFetchContext {
     pub task_pr_refs: Vec<board::PrRef>,
     pub known_issue_ids: HashMap<String, u64>,
     pub failed_issue_keys: HashSet<String>,
+    // Who a PR found from the branch must be opened by to be recorded on the
+    // task. A missing one is looked up during the fetch and handed back in
+    // the outcome.
+    pub github_viewer: Option<String>,
+    pub backlog_viewer_ids: HashMap<String, u64>,
+    // Last fetched values of merged `task_pr_refs`, served instead of
+    // fetching them again.
+    pub merged_prs: Vec<PrInfo>,
 }
 
 #[derive(Default)]
@@ -7839,6 +8089,14 @@ pub struct PrFetchOutcome {
     // not overwrite a cached value with it. Polling's `apply_pr_fetch_result`
     // deliberately does not consult this (see §6 in the plan doc).
     pub failures: Vec<String>,
+    pub branch: Option<String>,
+    // Numbers of the PRs found from the branch rather than from
+    // `task_pr_refs`, and of those the ones the viewer opened.
+    pub branch_prs: Vec<u32>,
+    pub own_branch_prs: Vec<u32>,
+    // Viewer identities looked up during this fetch, for the app to keep.
+    pub github_viewer: Option<String>,
+    pub backlog_viewer: Option<(String, u64)>,
 }
 
 pub struct BacklogRemote {
@@ -8002,10 +8260,19 @@ struct GhPr {
     head_ref_oid: String,
     #[serde(rename = "baseRefName")]
     base_ref_name: String,
+    #[serde(rename = "headRefName", default)]
+    head_ref_name: String,
+    #[serde(default)]
+    author: Option<GhAuthor>,
+}
+
+#[derive(serde::Deserialize)]
+struct GhAuthor {
+    login: String,
 }
 
 const JSON_FIELDS: &str =
-    "number,title,state,mergeable,isDraft,url,reviewDecision,headRefOid,baseRefName";
+    "number,title,state,mergeable,isDraft,url,reviewDecision,headRefOid,baseRefName,headRefName,author";
 
 fn pr_info_from_gh(pr: GhPr, reviews: Vec<ReviewEntry>) -> PrInfo {
     let status = if pr.mergeable == "CONFLICTING" {
@@ -8043,12 +8310,14 @@ fn pr_info_from_gh(pr: GhPr, reviews: Vec<ReviewEntry>) -> PrInfo {
         reviews,
         base_ref: pr.base_ref_name.into(),
         provider: PrProvider::GitHub,
+        reference: None,
+        head_ref: pr.head_ref_name.into(),
     }
 }
 
 pub async fn fetch_pr_list(
     working_dir: &std::path::Path,
-    context: PrFetchContext,
+    mut context: PrFetchContext,
 ) -> anyhow::Result<PrFetchOutcome> {
     let branch_output = smol::process::Command::new("git")
         .current_dir(working_dir)
@@ -8083,15 +8352,20 @@ pub async fn fetch_pr_list(
     // PRs linked with `agentium task add-pr` that belong to this repository.
     // Fetched alongside the branch-driven discovery rather than after it: the
     // PR polling loop disables itself when one pass exceeds 5 seconds.
-    let manual_refs: Vec<board::PrRef> = match remote_url.as_deref() {
-        Some(remote_url) => context
-            .task_pr_refs
-            .iter()
-            .filter(|reference| pr_ref_matches_remote(reference, remote_url))
-            .cloned()
-            .collect(),
-        None => Vec::new(),
-    };
+    let merged_prs = std::mem::take(&mut context.merged_prs);
+    let mut reused_prs: Vec<PrInfo> = Vec::new();
+    let mut manual_refs: Vec<board::PrRef> = Vec::new();
+    if let Some(remote_url) = remote_url.as_deref() {
+        for reference in &context.task_pr_refs {
+            if !pr_ref_matches_remote(reference, remote_url) {
+                continue;
+            }
+            match merged_prs.iter().find(|pr| pr.is_reference(reference)) {
+                Some(merged) => reused_prs.push(merged.clone()),
+                None => manual_refs.push(reference.clone()),
+            }
+        }
+    }
     let manual_fetch = futures::future::join_all(manual_refs.iter().map(|reference| async move {
         match fetch_pr_by_ref(reference).await {
             Ok(pr) => Ok(pr),
@@ -8107,33 +8381,165 @@ pub async fn fetch_pr_list(
             }
         }
     }));
-    let discovered_fetch = async {
-        match backlog_remote {
-            Some(remote) => fetch_backlog_pr_list(branch, remote, context).await,
-            None => fetch_github_pr_list(working_dir, branch).await,
+    let discovered_fetch = {
+        let branch = branch.clone();
+        async move {
+            match backlog_remote {
+                Some(remote) => fetch_backlog_pr_list(branch, remote, context).await,
+                None => {
+                    fetch_github_pr_list(working_dir, branch, context.github_viewer).await
+                }
+            }
         }
     };
     let (discovered, manual_prs) = futures::join!(discovered_fetch, manual_fetch);
 
     let mut outcome = discovered?;
-    for result in manual_prs {
-        match result {
-            Ok(pr) => {
-                if !outcome.prs.iter().any(|existing| existing.number == pr.number) {
-                    outcome.prs.push(pr);
-                }
-            }
-            Err(message) => outcome.failures.push(message),
+    outcome.branch = branch;
+    outcome.branch_prs = outcome.prs.iter().map(|pr| pr.number).collect();
+    for pr in &mut outcome.prs {
+        pr.reference = branch_pr_reference(remote_url.as_deref(), pr);
+    }
+    let manual_prs = manual_prs.into_iter().filter_map(|result| match result {
+        Ok(pr) => Some(pr),
+        Err(message) => {
+            outcome.failures.push(message);
+            None
+        }
+    });
+    for pr in reused_prs.into_iter().chain(manual_prs.collect::<Vec<_>>()) {
+        if !outcome.prs.iter().any(|existing| existing.number == pr.number) {
+            outcome.prs.push(pr);
         }
     }
     outcome.prs.sort_by_key(|pr| pr.number);
     Ok(outcome)
 }
 
+/// The reference a PR found from a worktree's branch is recorded under. It
+/// is named after the origin, as `agentium task add-pr <number>` names it,
+/// so that `pr_ref_matches_remote` keeps fetching it in that worktree after
+/// the repository is renamed. A PR of another owner (found through the
+/// `upstream` remote of a fork) keeps the name in its URL.
+fn branch_pr_reference(remote_url: Option<&str>, pr: &PrInfo) -> Option<board::PrRef> {
+    let from_url = board::parse_pr_ref(&pr.html_url).ok()?;
+    let board::PrRef::GitHub { repo: url_repo, .. } = &from_url else {
+        return Some(from_url);
+    };
+    let owner = |repo: &str| repo.split('/').next().unwrap_or_default().to_ascii_lowercase();
+    match remote_url.and_then(github_owner_repo_from_remote) {
+        Some(origin_repo) if owner(&origin_repo) == owner(url_repo) => Some(board::PrRef::GitHub {
+            repo: origin_repo,
+            number: pr.number,
+        }),
+        _ => Some(from_url),
+    }
+}
+
+/// The login `gh` is authenticated as. `None` records nothing, and the next
+/// fetch asks again.
+async fn github_viewer_login() -> Option<String> {
+    let output = smol::process::Command::new("gh")
+        .args(&["api", "user", "--jq", ".login"])
+        .output()
+        .await
+        .log_err()?;
+    if !output.status.success() {
+        log::warn!(
+            "gh api user failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return None;
+    }
+    let login = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!login.is_empty()).then_some(login)
+}
+
+/// The id of the user `bee` is authenticated as in the space at `web_host`.
+/// `None` records nothing, and the next fetch asks again.
+async fn backlog_viewer_id(web_host: &str) -> Option<u64> {
+    let output = smol::process::Command::new("bee")
+        .args(&["user", "me", "-s", web_host, "--json", "id"])
+        .output()
+        .await
+        .log_err()?;
+    if !output.status.success() {
+        log::warn!(
+            "bee user me failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return None;
+    }
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).log_err()?;
+    json["id"].as_u64()
+}
+
 async fn fetch_github_pr_list(
     working_dir: &std::path::Path,
     branch: Option<String>,
+    viewer: Option<String>,
 ) -> anyhow::Result<PrFetchOutcome> {
+    let needs_viewer = viewer.is_none();
+    let viewer_lookup = async move {
+        if needs_viewer {
+            github_viewer_login().await
+        } else {
+            None
+        }
+    };
+    let (branch_prs, looked_up_viewer) =
+        futures::join!(github_branch_prs(working_dir, branch), viewer_lookup);
+    let (mut gh_prs, failures) = branch_prs?;
+    let viewer = viewer.or_else(|| looked_up_viewer.clone());
+    let own_branch_prs = gh_prs
+        .iter()
+        .filter(|pr| {
+            viewer.is_some()
+                && pr.author.as_ref().map(|author| &author.login) == viewer.as_ref()
+        })
+        .map(|pr| pr.number)
+        .collect();
+
+    gh_prs.sort_by_key(|pr| pr.number);
+
+    // Fetch individual reviews via REST API to get avatar URLs, concurrently for
+    // all PRs: the PR polling loop permanently disables itself when one pass
+    // exceeds 5 seconds, so the cost must not grow linearly with the PR count.
+    let reviews_per_pr = futures::future::join_all(
+        gh_prs
+            .iter()
+            .map(|pr| fetch_reviews(Some(working_dir), &pr.url, &pr.head_ref_oid)),
+    )
+    .await;
+
+    let prs = gh_prs
+        .into_iter()
+        .zip(reviews_per_pr)
+        .map(|(pr, reviews)| {
+            let reviews = match reviews {
+                Ok(entries) => entries,
+                Err(err) => {
+                    log::warn!("failed to fetch reviews: {err}");
+                    Vec::new()
+                }
+            };
+            pr_info_from_gh(pr, reviews)
+        })
+        .collect();
+    Ok(PrFetchOutcome {
+        prs,
+        failures,
+        own_branch_prs,
+        github_viewer: looked_up_viewer,
+        ..PrFetchOutcome::default()
+    })
+}
+
+/// The PRs whose head is `branch`, with the failures met finding them.
+async fn github_branch_prs(
+    working_dir: &std::path::Path,
+    branch: Option<String>,
+) -> anyhow::Result<(Vec<GhPr>, Vec<String>)> {
     let mut failures: Vec<String> = Vec::new();
     let mut gh_prs: Vec<GhPr> = Vec::new();
     if let Some(branch) = branch {
@@ -8180,45 +8586,11 @@ async fn fetch_github_pr_list(
                 log::warn!("{message}");
                 failures.push(message);
             }
-            return Ok(PrFetchOutcome {
-                failures,
-                ..PrFetchOutcome::default()
-            });
+            return Ok((Vec::new(), failures));
         }
         gh_prs = vec![serde_json::from_slice(&output.stdout)?];
     }
-
-    gh_prs.sort_by_key(|pr| pr.number);
-
-    // Fetch individual reviews via REST API to get avatar URLs, concurrently for
-    // all PRs: the PR polling loop permanently disables itself when one pass
-    // exceeds 5 seconds, so the cost must not grow linearly with the PR count.
-    let reviews_per_pr = futures::future::join_all(
-        gh_prs
-            .iter()
-            .map(|pr| fetch_reviews(Some(working_dir), &pr.url, &pr.head_ref_oid)),
-    )
-    .await;
-
-    let prs = gh_prs
-        .into_iter()
-        .zip(reviews_per_pr)
-        .map(|(pr, reviews)| {
-            let reviews = match reviews {
-                Ok(entries) => entries,
-                Err(err) => {
-                    log::warn!("failed to fetch reviews: {err}");
-                    Vec::new()
-                }
-            };
-            pr_info_from_gh(pr, reviews)
-        })
-        .collect();
-    Ok(PrFetchOutcome {
-        prs,
-        failures,
-        ..PrFetchOutcome::default()
-    })
+    Ok((gh_prs, failures))
 }
 
 enum BacklogIssueIdError {
@@ -8267,7 +8639,16 @@ struct BeePr {
     base: String,
     branch: String,
     status: BeePrStatus,
+    #[serde(rename = "createdUser", default)]
+    created_user: Option<BeeUser>,
 }
+
+#[derive(serde::Deserialize)]
+struct BeeUser {
+    id: u64,
+}
+
+const BEE_PR_JSON_FIELDS: &str = "number,summary,base,branch,status,createdUser";
 
 fn pr_info_from_bee(pr: BeePr, remote: &BacklogRemote) -> PrInfo {
     let status = match pr.status.name.as_str() {
@@ -8294,6 +8675,8 @@ fn pr_info_from_bee(pr: BeePr, remote: &BacklogRemote) -> PrInfo {
         reviews: Vec::new(),
         base_ref: pr.base.into(),
         provider: PrProvider::Backlog,
+        reference: None,
+        head_ref: pr.branch.into(),
     }
 }
 
@@ -8367,7 +8750,7 @@ async fn fetch_backlog_pr_list(
         "-s".into(),
         remote.web_host.clone(),
         "--json".into(),
-        "number,summary,base,branch,status".into(),
+        BEE_PR_JSON_FIELDS.into(),
         "-L".into(),
         "100".into(),
     ];
@@ -8376,7 +8759,20 @@ async fn fetch_backlog_pr_list(
         args.push(id.to_string());
     }
 
-    let output = smol::process::Command::new("bee").args(&args).output().await?;
+    let known_viewer = context.backlog_viewer_ids.get(&remote.web_host).copied();
+    let viewer_lookup = async {
+        match known_viewer {
+            Some(_) => None,
+            None => backlog_viewer_id(&remote.web_host).await,
+        }
+    };
+    let (output, looked_up_viewer) = futures::join!(
+        smol::process::Command::new("bee").args(&args).output(),
+        viewer_lookup
+    );
+    let output = output?;
+    let viewer = known_viewer.or(looked_up_viewer);
+    outcome.backlog_viewer = looked_up_viewer.map(|id| (remote.web_host.clone(), id));
     if !output.status.success() {
         let message = format!(
             "bee pr list failed: {}",
@@ -8388,9 +8784,19 @@ async fn fetch_backlog_pr_list(
     }
 
     let bee_prs: Vec<BeePr> = serde_json::from_slice(&output.stdout)?;
-    outcome.prs = bee_prs
+    let branch_prs: Vec<BeePr> = bee_prs
         .into_iter()
         .filter(|pr| pr.branch == branch)
+        .collect();
+    outcome.own_branch_prs = branch_prs
+        .iter()
+        .filter(|pr| {
+            viewer.is_some() && pr.created_user.as_ref().map(|user| user.id) == viewer
+        })
+        .map(|pr| pr.number)
+        .collect();
+    outcome.prs = branch_prs
+        .into_iter()
         .map(|pr| pr_info_from_bee(pr, &remote))
         .collect();
     outcome.prs.sort_by_key(|pr| pr.number);
@@ -8579,7 +8985,10 @@ pub async fn fetch_pr_by_ref(reference: &board::PrRef) -> anyhow::Result<PrInfo>
                     Vec::new()
                 }
             };
-            Ok(pr_info_from_gh(pr, reviews))
+            Ok(PrInfo {
+                reference: Some(reference.clone()),
+                ..pr_info_from_gh(pr, reviews)
+            })
         }
         board::PrRef::Backlog {
             web_host,
@@ -8599,7 +9008,7 @@ pub async fn fetch_pr_by_ref(reference: &board::PrRef) -> anyhow::Result<PrInfo>
                     "-s",
                     web_host,
                     "--json",
-                    "number,summary,base,branch,status",
+                    BEE_PR_JSON_FIELDS,
                 ])
                 .output()
                 .await?;
@@ -8615,7 +9024,10 @@ pub async fn fetch_pr_by_ref(reference: &board::PrRef) -> anyhow::Result<PrInfo>
                 project: project.clone(),
                 repo: repo.clone(),
             };
-            Ok(pr_info_from_bee(pr, &remote))
+            Ok(PrInfo {
+                reference: Some(reference.clone()),
+                ..pr_info_from_bee(pr, &remote)
+            })
         }
     }
 }
@@ -9023,6 +9435,7 @@ impl AgentiumApp {
             .children(coordinator_tabs.map(|(_, _, tabs)| tabs))
             .children(coordinator_error);
         let mut linked_prs = Vec::new();
+        let mut overview_task_id = None;
         if let task_overview::OverviewScope::Task(task_id) = scope {
             if let Some(task) = self
                 .board
@@ -9035,36 +9448,63 @@ impl AgentiumApp {
                     content = content.child(self.render_issue_row(task_id, issue, &colors, cx));
                 }
                 linked_prs = task.prs;
+                overview_task_id = Some(task_id);
             }
         }
-        let mut prs = Vec::new();
-        let mut seen_prs = HashSet::new();
-        for arena_id in &arena_ids {
-            for pr in self.pr_info.get(arena_id).into_iter().flatten() {
-                if seen_prs.insert(pr.html_url.clone()) {
-                    prs.push(pr.clone());
+        // Each shown live arena's branch and directory name.
+        let checkouts: Vec<(Option<String>, Option<String>)> = arena_ids
+            .iter()
+            .filter_map(|id| {
+                let arena = self.arenas.iter().find(|arena| arena.entity_id() == *id)?;
+                let working_directory = arena.read(cx).working_directory.clone()?;
+                let branch = self
+                    .arena_git_info(&working_directory, cx)
+                    .and_then(|info| info.branch);
+                let directory = working_directory
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string());
+                Some((branch, directory))
+            })
+            .collect();
+        // Live values first, so they win over cached ones of the same PR.
+        let fetched: Vec<PrInfo> = arena_ids
+            .iter()
+            .flat_map(|arena_id| self.pr_info.get(arena_id).into_iter().flatten())
+            .chain(paths.iter().flat_map(|path| {
+                self.pr_cache
+                    .get(&path.to_string_lossy().to_string())
+                    .into_iter()
+                    .flatten()
+            }))
+            .cloned()
+            .collect();
+        // The task's PRs in the order they were linked, then the ones only
+        // found from a branch: another author's, or an arena's that no task
+        // records into.
+        let mut entries: Vec<(PrInfo, Option<(Uuid, board::PrRef)>)> = Vec::new();
+        let mut unfetched_prs = Vec::new();
+        for reference in linked_prs {
+            let pr = fetched
+                .iter()
+                .find(|pr| pr.is_reference(&reference))
+                .or_else(|| self.pr_ref_cache.get(&reference.key()))
+                .cloned();
+            match pr {
+                Some(pr) => {
+                    entries.push((pr, overview_task_id.map(|task_id| (task_id, reference))))
                 }
+                None => unfetched_prs.push(reference),
             }
         }
-        for path in &paths {
-            for pr in self
-                .pr_cache
-                .get(&path.to_string_lossy().to_string())
-                .into_iter()
-                .flatten()
-            {
-                if seen_prs.insert(pr.html_url.clone()) {
-                    prs.push(pr.clone());
-                }
+        for pr in fetched {
+            if !entries.iter().any(|(entry, _)| entry.is_same_pr(&pr)) {
+                entries.push((pr, None));
             }
         }
-        if !prs.is_empty() || !linked_prs.is_empty() {
+        if !entries.is_empty() || !unfetched_prs.is_empty() {
             content = content.child(overview_section_header("Pull requests", &colors));
-            for reference in linked_prs {
+            for reference in unfetched_prs {
                 let url = reference.html_url();
-                if seen_prs.iter().any(|seen| seen.as_ref() == url) {
-                    continue;
-                }
                 content = content.child(
                     div().pl_5().child(
                         Button::new(
@@ -9075,24 +9515,48 @@ impl AgentiumApp {
                     ),
                 );
             }
-            for pr in prs {
+            for (pr, task_link) in entries {
                 let ci = arena_ids
                     .iter()
                     .filter(|id| {
-                        self.pr_info.get(id).is_some_and(|prs| {
-                            prs.iter()
-                                .any(|candidate| candidate.html_url == pr.html_url)
-                        })
+                        self.pr_info
+                            .get(id)
+                            .is_some_and(|prs| prs.iter().any(|candidate| candidate.is_same_pr(&pr)))
                     })
                     .find_map(|id| self.ci_status.get(&(*id, pr.number)));
+                let checked_out_in = checkouts
+                    .iter()
+                    .find(|(branch, _)| {
+                        !pr.head_ref.is_empty() && branch.as_deref() == Some(&*pr.head_ref)
+                    })
+                    .map(|(_, directory)| directory.clone().unwrap_or_default());
+                // The next fetch of the checkout would record the PR again.
+                let task_link = task_link.filter(|_| checked_out_in.is_none());
                 let (status, review) =
-                    self.render_pr_elements("overview-pr", &pr, ci, None, true, true, None, cx);
+                    self.render_pr_elements("overview-pr", &pr, ci, None, true, true, task_link, cx);
                 content = content.child(
                     v_flex()
                         .pl_5()
                         .gap_1()
                         .child(div().text_sm().child(pr.title.clone()))
-                        .child(h_flex().gap_1().child(status).children(review)),
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .child(status)
+                                .children(review)
+                                .children(checked_out_in.map(|directory| {
+                                    h_flex()
+                                        .gap_0p5()
+                                        .items_center()
+                                        .text_color(colors.text_muted)
+                                        .child(
+                                            Icon::new(IconName::Folder)
+                                                .size(IconSize::XSmall)
+                                                .color(Color::Muted),
+                                        )
+                                        .child(directory)
+                                })),
+                        ),
                 );
             }
         } else {
@@ -9621,7 +10085,7 @@ impl AgentiumApp {
                                     tooltip_branch.as_deref(),
                                     multiple_prs,
                                     is_active,
-                                    self.manual_pr_link_for_arena(i, &pr.html_url),
+                                    self.manual_pr_link_for_arena(i, pr),
                                     cx,
                                 );
                                 pr_rows.push((pr_el, review_el));
@@ -11011,29 +11475,11 @@ impl AgentiumApp {
             .working_directory
             .as_ref()
             .and_then(|working_dir| self.arena_git_info(working_dir, cx));
-        let branch = git_info.as_ref().and_then(|info| info.branch.clone());
         let (ref_icon, ref_label) = git_reference_label(git_info.as_ref());
         let diff_stats = git_info
             .as_ref()
             .map(|info| (info.lines_added, info.lines_deleted))
             .filter(|(added, deleted)| *added > 0 || *deleted > 0);
-        let prs: Vec<PrInfo> = self.pr_info.get(&entity_id).cloned().unwrap_or_default();
-        let multiple_prs = prs.len() > 1;
-        let pr_rows: Vec<(AnyElement, Option<AnyElement>)> = prs
-            .iter()
-            .map(|pr| {
-                self.render_pr_elements(
-                    &format!("overview-arena-pr-{arena_id}"),
-                    pr,
-                    self.ci_status.get(&(entity_id, pr.number)),
-                    branch.as_deref(),
-                    multiple_prs,
-                    true,
-                    self.manual_pr_link_for_arena(arena_index, &pr.html_url),
-                    cx,
-                )
-            })
-            .collect();
         let changes_arena = arena_entity.clone();
         let menu_arena = arena_entity.clone();
         let rename_arena = arena_entity.clone();
@@ -11186,14 +11632,6 @@ impl AgentiumApp {
                         )
                     }),
             )
-            .children(pr_rows.into_iter().map(|(pr_el, review_el)| {
-                h_flex()
-                    .items_center()
-                    .gap_1()
-                    .text_xs()
-                    .child(pr_el)
-                    .children(review_el)
-            }))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.switch_arena(arena_index, window, cx);
             }))
@@ -12406,7 +12844,8 @@ mod tests {
         ClaudeSessionState, InboxAsker, InboxOption, InboxQuestion, WorktreeRow, permission_summary, backlog_issue_keys_in_branch, next_title_driven_state,
         parse_backlog_remote, pr_ref_matches_remote, sender_label, tail_lines, task_fetch_inputs,
         tasks_sharing_arena, with_from_line, resolve_selected_task, arena_to_open_for_task,
-        TaskDotState, TaskStateDot, TaskStatusDots,
+        TaskDotState, TaskStateDot, TaskStatusDots, PrInfo, PrProvider, PrStatus,
+        branch_pr_reference, mentions_issue_key, recording_targets,
     };
     use crate::arena::TitleState;
     use crate::board::{BoardTask, IssueLink, IssueRef, PrRef};
@@ -13208,6 +13647,99 @@ mod tests {
             backlog_issue_keys_in_branch("FIX-123/things"),
             vec!["FIX-123".to_string()]
         );
+    }
+
+    fn github_pr(number: u32, html_url: &str) -> PrInfo {
+        PrInfo {
+            number,
+            title: "".into(),
+            status: PrStatus::Open,
+            html_url: html_url.to_string().into(),
+            review_decision: None,
+            review_count: 0,
+            head_sha: "".into(),
+            reviews: Vec::new(),
+            base_ref: "main".into(),
+            provider: PrProvider::GitHub,
+            reference: None,
+            head_ref: "".into(),
+        }
+    }
+
+    #[test]
+    fn issue_keys_are_mentioned_only_as_whole_keys() {
+        let key = "BLG_AI_INTEGRATION-866";
+        assert!(mentions_issue_key("docs/BLG_AI_INTEGRATION-866-continuation-remnants", key));
+        assert!(mentions_issue_key("BLG_AI_INTEGRATION-866 fix(backend): accept", key));
+        assert!(!mentions_issue_key("docs/BLG_AI_INTEGRATION-8660-other", key));
+        assert!(!mentions_issue_key("XBLG_AI_INTEGRATION-866", key));
+        assert!(!mentions_issue_key("main", key));
+    }
+
+    #[test]
+    fn a_branch_pr_is_recorded_on_the_only_task_or_on_tasks_it_mentions() {
+        let first = Uuid::from_u128(1);
+        let second = Uuid::from_u128(2);
+        assert_eq!(recording_targets(&[(first, Vec::new())], Some("main"), "Title"), vec![first]);
+
+        let shared = [
+            (first, vec!["PROJ-1".to_string()]),
+            (second, vec!["PROJ-2".to_string()]),
+        ];
+        assert_eq!(recording_targets(&shared, Some("feature/PROJ-2-x"), "Title"), vec![second]);
+        assert_eq!(recording_targets(&shared, Some("feature/x"), "PROJ-1 Fix"), vec![first]);
+        assert!(recording_targets(&shared, Some("feature/x"), "Fix").is_empty());
+        assert!(recording_targets(&[], Some("feature/PROJ-1"), "Fix").is_empty());
+    }
+
+    #[test]
+    fn a_branch_pr_is_named_after_the_origin_unless_another_owner_hosts_it() {
+        let renamed = github_pr(995, "https://github.com/acme/new-name/pull/995");
+        let reference = branch_pr_reference(Some("https://github.com/acme/old-name.git"), &renamed);
+        assert_eq!(
+            reference,
+            Some(PrRef::GitHub {
+                repo: "acme/old-name".to_string(),
+                number: 995
+            })
+        );
+
+        let upstream = github_pr(7, "https://github.com/upstream/project/pull/7");
+        let reference = branch_pr_reference(Some("git@github.com:me/project.git"), &upstream);
+        assert_eq!(
+            reference,
+            Some(PrRef::GitHub {
+                repo: "upstream/project".to_string(),
+                number: 7
+            })
+        );
+    }
+
+    #[test]
+    fn a_pr_matches_its_reference_after_a_rename_and_by_url_when_cached_without_one() {
+        let linked = PrRef::GitHub {
+            repo: "acme/old-name".to_string(),
+            number: 995,
+        };
+        let mut pr = github_pr(995, "https://github.com/acme/new-name/pull/995");
+        assert!(!pr.is_reference(&linked));
+        pr.reference = Some(linked.clone());
+        assert!(pr.is_reference(&linked));
+
+        let cached: PrInfo = serde_json::from_value(serde_json::json!({
+            "number": 995,
+            "title": "t",
+            "status": "open",
+            "html_url": "https://github.com/acme/old-name/pull/995",
+            "review_decision": null,
+            "review_count": 0,
+            "head_sha": "",
+            "reviews": [],
+            "base_ref": "main",
+            "provider": "github",
+        }))
+        .unwrap();
+        assert!(cached.is_reference(&linked));
     }
 
     #[test]
