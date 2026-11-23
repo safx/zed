@@ -40,6 +40,8 @@ pub const MAX_TODO_TEXT_CHARS: usize = 2000;
 pub const MAX_OPEN_TODOS_PER_SCOPE: usize = 30;
 /// Done items older than this are dropped when the store loads.
 const DONE_RETENTION_DAYS: i64 = 30;
+/// A proposal nobody touched for this long moves under Stale.
+pub const STALE_AFTER: chrono::TimeDelta = chrono::TimeDelta::days(3);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -140,6 +142,21 @@ pub struct TodoItem {
 impl TodoItem {
     pub fn is_open(&self) -> bool {
         self.state != TodoState::Done
+    }
+
+    /// Derived from `updated_at` rather than stored, so every change to the
+    /// item brings it back without each writer clearing a flag. User tasks
+    /// never go stale: they are what the user promised to do, and hiding
+    /// them would lose that promise.
+    pub fn is_stale(&self, now: DateTime<Utc>) -> bool {
+        self.is_open()
+            && !self.aside
+            && self.kind == InboxTodoKind::Proposal
+            && now - self.updated_at >= STALE_AFTER
+    }
+
+    pub fn counts_as_pending(&self, now: DateTime<Utc>) -> bool {
+        self.is_open() && !self.aside && !self.is_stale(now)
     }
 
     pub fn is_assigned_to(&self, asker: &InboxAsker) -> bool {
@@ -687,7 +704,7 @@ impl InboxTodos {
             .with_context(|| format!("no To do item #{todo_id}"))
     }
 
-    fn open_items_in_same_scope(&self, draft: &TodoDraft) -> usize {
+    fn open_items_in_same_scope(&self, draft: &TodoDraft) -> Vec<&TodoItem> {
         self.items
             .iter()
             .filter(|item| item.is_open())
@@ -695,7 +712,7 @@ impl InboxTodos {
                 Some(task_id) => item.task_id == Some(task_id),
                 None => item.task_id.is_none() && item.arena_path == draft.arena_path,
             })
-            .count()
+            .collect()
     }
 
     pub(crate) fn add(
@@ -706,12 +723,18 @@ impl InboxTodos {
     ) -> anyhow::Result<u64> {
         let title = validate_todo_title(&draft.title)?;
         let detail = validate_todo_text("detail", draft.detail.as_deref())?;
-        if self.open_items_in_same_scope(&draft) >= MAX_OPEN_TODOS_PER_SCOPE {
+        let now = Utc::now();
+        let open = self.open_items_in_same_scope(&draft);
+        // Stale and Off task items still count: the cap stops an agent from
+        // adding without end, and folded items would let it.
+        if open.len() >= MAX_OPEN_TODOS_PER_SCOPE {
+            let stale = open.iter().filter(|item| item.is_stale(now)).count();
+            let aside = open.iter().filter(|item| item.aside).count();
             anyhow::bail!(
-                "this task already has {MAX_OPEN_TODOS_PER_SCOPE} open To do items; close some first"
+                "this task already has {MAX_OPEN_TODOS_PER_SCOPE} open To do items \
+                 ({stale} under Stale, {aside} under Off task); close some first"
             );
         }
-        let now = Utc::now();
         let id = *next_id;
         *next_id += 1;
         let (state, request) = match (&draft.assignee, &draft.created_by) {
@@ -766,6 +789,8 @@ impl InboxTodos {
             .map(|item| item.id)
             .collect();
         check_sort(&open, ordered, aside)?;
+        // `updated_at` stays: the Task Coordinator sorts after every batch,
+        // so touching it here would keep every item from going stale.
         for (rank, todo_id) in ordered.iter().chain(aside).enumerate() {
             let item = self.item_mut(*todo_id)?;
             item.rank = Some(rank as u32);
@@ -776,6 +801,9 @@ impl InboxTodos {
         Ok(())
     }
 
+    /// Only the user's item menu calls this, so it counts as touching the
+    /// item: an old item moved back from Off task lands in its group, not
+    /// straight under Stale.
     pub(crate) fn set_aside(
         &mut self,
         todo_id: u64,
@@ -785,6 +813,17 @@ impl InboxTodos {
         let item = self.item_mut(todo_id)?;
         anyhow::ensure!(item.is_open(), "To do item #{todo_id} is already done");
         item.aside = aside;
+        item.updated_at = Utc::now();
+        self.persist(cx);
+        cx.notify();
+        Ok(())
+    }
+
+    /// Brings a stale item back into its group for another `STALE_AFTER`.
+    pub(crate) fn keep(&mut self, todo_id: u64, cx: &mut Context<Self>) -> anyhow::Result<()> {
+        let item = self.item_mut(todo_id)?;
+        anyhow::ensure!(item.is_open(), "To do item #{todo_id} is already done");
+        item.updated_at = Utc::now();
         self.persist(cx);
         cx.notify();
         Ok(())
@@ -1265,6 +1304,7 @@ pub(crate) enum InboxTodoViewEvent {
     ItemMenu {
         todo_id: u64,
         aside: bool,
+        stale: bool,
         position: Point<Pixels>,
     },
     /// The user wants to pick a session for the item; the app shows the menu.
@@ -1379,6 +1419,7 @@ pub(crate) struct InboxTodoView {
     last_report: Option<SendReport>,
     show_done: bool,
     show_aside: bool,
+    show_stale: bool,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -1404,6 +1445,7 @@ impl InboxTodoView {
             last_report: None,
             show_done: false,
             show_aside: false,
+            show_stale: false,
             focus_handle: cx.focus_handle(),
             _subscriptions: vec![subscription],
         };
@@ -1447,9 +1489,8 @@ impl InboxTodoView {
         cx.notify();
     }
 
-    /// Open items in scope: Pick (proposals) first, then You do, newest first
-    /// within each.
-    pub(crate) fn open_items(&self, cx: &App) -> Vec<TodoItem> {
+    /// Open items in scope, in the order of [`todo_display_key`].
+    pub(crate) fn open_items(&self, now: DateTime<Utc>, cx: &App) -> Vec<TodoItem> {
         let mut items: Vec<TodoItem> = self
             .todos
             .read(cx)
@@ -1458,7 +1499,7 @@ impl InboxTodoView {
             .filter(|item| item.is_open() && self.scope.contains(item))
             .cloned()
             .collect();
-        items.sort_by_key(todo_display_key);
+        items.sort_by_key(|item| todo_display_key(item, now));
         items
     }
 
@@ -1529,7 +1570,7 @@ impl InboxTodoView {
                 wanted.insert((item.id, ItemText::Detail), detail.clone().into());
             }
         };
-        for item in self.open_items(cx) {
+        for item in self.open_items(Utc::now(), cx) {
             add(&item, item.title.clone());
         }
         if self.show_done {
@@ -1576,7 +1617,7 @@ impl InboxTodoView {
 
     fn chosen_ids(&self, cx: &App) -> Vec<u64> {
         let todos = self.todos.read(cx);
-        self.open_items(cx)
+        self.open_items(Utc::now(), cx)
             .iter()
             .filter(|item| todos.choice(item.id).is_some())
             .map(|item| item.id)
@@ -1772,6 +1813,7 @@ impl InboxTodoView {
     fn render_item(
         &self,
         item: &TodoItem,
+        stale: bool,
         choice: Option<TodoChoice>,
         styles: &TextStyles,
         cx: &mut Context<Self>,
@@ -1824,6 +1866,7 @@ impl InboxTodoView {
                     cx.emit(InboxTodoViewEvent::ItemMenu {
                         todo_id,
                         aside,
+                        stale,
                         position: event.position,
                     });
                 }),
@@ -1886,6 +1929,33 @@ impl InboxTodoView {
                     )
                 },
             )
+    }
+
+    /// The toggle cannot fold the group while one of its items is chosen:
+    /// the choice would then be sent unseen.
+    fn render_folded_group(
+        &self,
+        id: &'static str,
+        title: String,
+        chosen: bool,
+        hint: String,
+        toggle: fn(&mut Self),
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let hint_color = cx.theme().colors().text_placeholder;
+        h_flex()
+            .gap_2()
+            .mt_2()
+            .child(
+                Button::new(id, title)
+                    .disabled(chosen)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        toggle(this);
+                        cx.notify();
+                    })),
+            )
+            .child(div().text_xs().text_color(hint_color).child(hint))
+            .into_any_element()
     }
 
     fn render_done(&self, styles: &TextStyles, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1951,6 +2021,10 @@ impl InboxTodoView {
     }
 }
 
+fn fold_arrow(shown: bool) -> &'static str {
+    if shown { "▾" } else { "▸" }
+}
+
 fn kind_rank(kind: InboxTodoKind) -> u8 {
     match kind {
         InboxTodoKind::Proposal => 0,
@@ -1959,11 +2033,17 @@ fn kind_rank(kind: InboxTodoKind) -> u8 {
 }
 
 /// The order Task Overview and `todo list` show open items in: Pick, You
-/// do, then Off task, each in `todo sort` order with the items added since
-/// last, by id. Not by last update: assigning or sending Go would move an
-/// item to the top.
-pub(crate) fn todo_display_key(item: &TodoItem) -> (u8, u32, u64) {
-    let group = if item.aside { 2 } else { kind_rank(item.kind) };
+/// do, Stale, then Off task, each in `todo sort` order with the items added
+/// since last, by id. Not by last update: assigning or sending Go would move
+/// an item to the top.
+pub(crate) fn todo_display_key(item: &TodoItem, now: DateTime<Utc>) -> (u8, u32, u64) {
+    let group = if item.aside {
+        3
+    } else if item.is_stale(now) {
+        2
+    } else {
+        kind_rank(item.kind)
+    };
     (group, item.rank.unwrap_or(u32::MAX), item.id)
 }
 
@@ -2081,7 +2161,8 @@ impl Render for InboxTodoView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.theme().colors().clone();
         let styles = TextStyles::new(window, cx);
-        let items = self.open_items(cx);
+        let now = Utc::now();
+        let items = self.open_items(now, cx);
         let choices: Vec<Option<TodoChoice>> = {
             let todos = self.todos.read(cx);
             items.iter().map(|item| todos.choice(item.id)).collect()
@@ -2106,26 +2187,57 @@ impl Render for InboxTodoView {
         };
         let mut proposals = Vec::new();
         let mut user_tasks = Vec::new();
+        let mut stale_items = Vec::new();
         let mut aside_items = Vec::new();
+        let stale_flags: Vec<bool> = items.iter().map(|item| item.is_stale(now)).collect();
         let aside_count = items.iter().filter(|item| item.aside).count();
-        // A chosen item moved under Off task (by `todo sort` or the menu)
-        // would otherwise be sent or closed without being seen.
+        let stale_count = stale_flags.iter().filter(|stale| **stale).count();
+        // A chosen item moved under Off task (by `todo sort` or the menu), or
+        // gone stale, would otherwise be sent or closed without being seen.
         let aside_chosen = items
             .iter()
             .zip(&choices)
             .any(|(item, choice)| item.aside && choice.is_some());
+        let stale_chosen = stale_flags
+            .iter()
+            .zip(&choices)
+            .any(|(stale, choice)| *stale && choice.is_some());
         let show_aside = self.show_aside || aside_chosen;
-        for (item, choice) in items.iter().zip(choices) {
-            if item.aside && !show_aside {
-                continue;
-            }
-            let element = self.render_item(item, choice, &styles, cx).into_any_element();
-            match (item.aside, item.kind) {
-                (true, _) => aside_items.push(element),
-                (false, InboxTodoKind::Proposal) => proposals.push(element),
-                (false, InboxTodoKind::UserTask) => user_tasks.push(element),
+        let show_stale = self.show_stale || stale_chosen;
+        for ((item, stale), choice) in items.iter().zip(stale_flags).zip(choices) {
+            let (shown, target) = if item.aside {
+                (show_aside, &mut aside_items)
+            } else if stale {
+                (show_stale, &mut stale_items)
+            } else if item.kind == InboxTodoKind::Proposal {
+                (true, &mut proposals)
+            } else {
+                (true, &mut user_tasks)
+            };
+            if shown {
+                target.push(self.render_item(item, stale, choice, &styles, cx).into_any_element());
             }
         }
+        let stale_header = (stale_count > 0).then(|| {
+            self.render_folded_group(
+                "todo-stale-toggle",
+                format!("{} Stale · {stale_count}", fold_arrow(show_stale)),
+                stale_chosen,
+                format!("No update for {} days", STALE_AFTER.num_days()),
+                |this| this.show_stale = !this.show_stale,
+                cx,
+            )
+        });
+        let aside_header = (aside_count > 0).then(|| {
+            self.render_folded_group(
+                "todo-aside-toggle",
+                format!("{} Off task · {aside_count}", fold_arrow(show_aside)),
+                aside_chosen,
+                "Not needed to finish this task".to_string(),
+                |this| this.show_aside = !this.show_aside,
+                cx,
+            )
+        });
         let report = self.last_report.as_ref().map(|report| {
             format!(
                 "Sent: {} requested, {} closed.",
@@ -2196,34 +2308,8 @@ impl Render for InboxTodoView {
             .when(!user_tasks.is_empty(), |d| {
                 d.child(group("You do", "Done when finished")).children(user_tasks)
             })
-            .when(aside_count > 0, |d| {
-                d.child(
-                    h_flex()
-                        .gap_2()
-                        .mt_2()
-                        .child(
-                            Button::new(
-                                "todo-aside-toggle",
-                                format!(
-                                    "{} Off task · {aside_count}",
-                                    if show_aside { "▾" } else { "▸" }
-                                ),
-                            )
-                            .disabled(aside_chosen)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_aside = !this.show_aside;
-                                cx.notify();
-                            })),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(colors.text_placeholder)
-                                .child("Not needed to finish this task"),
-                        ),
-                )
-                .children(aside_items)
-            })
+            .when_some(stale_header, |d, header| d.child(header).children(stale_items))
+            .when_some(aside_header, |d, header| d.child(header).children(aside_items))
             .child(self.render_done(&styles, cx))
             .into_any_element()
     }
@@ -2239,7 +2325,7 @@ mod tests {
         TodoDraft, TodoItem, TodoOutcome, TodoScope, TodoState, acp_restore_outcome,
         advance_pending_restores, find_item_location, parse_todo_file, prune_done,
         record_restore_launch, send_button_label, todo_request_message, todo_restore_plan,
-        check_sort, todo_display_key, ItemStatus, item_status,
+        check_sort, todo_display_key, ItemStatus, item_status, STALE_AFTER,
     };
     use crate::InboxAsker;
     use crate::arena::Arena;
@@ -2453,7 +2539,7 @@ mod tests {
             todos.read_with(cx, |todos, _| {
                 let mut items: Vec<&TodoItem> =
                     todos.items().iter().filter(|item| item.is_open()).collect();
-                items.sort_by_key(|item| todo_display_key(item));
+                items.sort_by_key(|item| todo_display_key(item, chrono::Utc::now()));
                 items.iter().map(|item| item.id).collect::<Vec<_>>()
             })
         };
@@ -2476,6 +2562,158 @@ mod tests {
 
         todos.update(cx, |todos, cx| todos.set_aside(second, false, cx)).unwrap();
         assert_eq!(shown(cx), vec![third, first, second, added, user]);
+    }
+
+    fn make_stale(todos: &Entity<InboxTodos>, todo_id: u64, cx: &mut TestAppContext) {
+        todos.update(cx, |todos, cx| {
+            todos.item_mut(todo_id).unwrap().updated_at -= STALE_AFTER + chrono::TimeDelta::days(1);
+            cx.notify();
+        });
+    }
+
+    fn is_stale(todos: &Entity<InboxTodos>, todo_id: u64, cx: &mut TestAppContext) -> bool {
+        todos.read_with(cx, |todos, _| todos.item(todo_id).unwrap().is_stale(chrono::Utc::now()))
+    }
+
+    #[test]
+    fn only_an_untouched_open_proposal_goes_stale() {
+        let now = chrono::Utc::now();
+        let item = |kind, age: chrono::TimeDelta| TodoItem {
+            id: 1,
+            task_id: None,
+            arena_path: None,
+            arena_name: "zed".to_string(),
+            branch: None,
+            kind,
+            title: "x".to_string(),
+            detail: None,
+            created_by: TodoCreator::Human,
+            assigned: Vec::new(),
+            state: TodoState::Open,
+            request: None,
+            resolution: None,
+            created_at: now - age,
+            updated_at: now - age,
+            rank: None,
+            aside: false,
+        };
+        let second = chrono::TimeDelta::seconds(1);
+
+        let recent = item(InboxTodoKind::Proposal, STALE_AFTER - second);
+        assert!(!recent.is_stale(now));
+        assert!(recent.counts_as_pending(now));
+        let stale = item(InboxTodoKind::Proposal, STALE_AFTER);
+        assert!(stale.is_stale(now));
+        assert!(!stale.counts_as_pending(now));
+
+        let user_task = item(InboxTodoKind::UserTask, STALE_AFTER * 10);
+        assert!(!user_task.is_stale(now), "what the user promised to do never goes stale");
+        assert!(user_task.counts_as_pending(now));
+        let aside = TodoItem {
+            aside: true,
+            ..item(InboxTodoKind::Proposal, STALE_AFTER)
+        };
+        assert!(!aside.is_stale(now), "Off task wins");
+        assert!(!aside.counts_as_pending(now));
+        let done = TodoItem {
+            state: TodoState::Done,
+            ..item(InboxTodoKind::Proposal, STALE_AFTER)
+        };
+        assert!(!done.is_stale(now));
+        assert!(!done.counts_as_pending(now));
+    }
+
+    #[gpui::test]
+    fn stale_items_list_after_you_do_and_before_off_task(cx: &mut TestAppContext) {
+        let todos = store(cx);
+        let mut next_id = 1;
+        let task = Uuid::new_v4();
+        let scope = TodoScope {
+            task_id: Some(task),
+            arena_paths: Vec::new(),
+            arena_names: Vec::new(),
+        };
+        let mut add = |kind, title: &str, cx: &mut TestAppContext| {
+            todos.update(cx, |todos, cx| todos.add(draft(kind, title, Some(task)), &mut next_id, cx).unwrap())
+        };
+        let fresh = add(InboxTodoKind::Proposal, "Fresh", cx);
+        let old_a = add(InboxTodoKind::Proposal, "Old A", cx);
+        let old_b = add(InboxTodoKind::Proposal, "Old B", cx);
+        let user = add(InboxTodoKind::UserTask, "Verify", cx);
+        let off = add(InboxTodoKind::Proposal, "Off", cx);
+        todos
+            .update(cx, |todos, cx| todos.sort(&scope, &[old_b, fresh, old_a, user], &[off], cx))
+            .unwrap();
+        for todo_id in [old_a, old_b, user, off] {
+            make_stale(&todos, todo_id, cx);
+        }
+        let shown = todos.read_with(cx, |todos, _| {
+            let now = chrono::Utc::now();
+            let mut items: Vec<&TodoItem> = todos.items().iter().filter(|item| item.is_open()).collect();
+            items.sort_by_key(|item| todo_display_key(item, now));
+            items.iter().map(|item| item.id).collect::<Vec<_>>()
+        });
+        // Stale keeps the sorted order among its items.
+        assert_eq!(shown, vec![fresh, user, old_b, old_a, off]);
+    }
+
+    #[gpui::test]
+    fn touching_a_stale_item_brings_it_back_but_sorting_does_not(cx: &mut TestAppContext) {
+        let todos = store(cx);
+        let mut next_id = 1;
+        let task = Uuid::new_v4();
+        let scope = TodoScope {
+            task_id: Some(task),
+            arena_paths: Vec::new(),
+            arena_names: Vec::new(),
+        };
+        let mut add = |title: &str, cx: &mut TestAppContext| {
+            todos.update(cx, |todos, cx| {
+                todos.add(draft(InboxTodoKind::Proposal, title, Some(task)), &mut next_id, cx).unwrap()
+            })
+        };
+        let kept = add("Kept", cx);
+        let updated = add("Updated", cx);
+        let assigned = add("Assigned", cx);
+        let taken = add("Taken", cx);
+        let withdrawn = add("Withdrawn", cx);
+        let moved_back = add("Moved back by the user", cx);
+        let sorted = add("Sorted", cx);
+        let sorted_back = add("Sorted back from Off task", cx);
+        todos.update(cx, |todos, cx| {
+            todos.take(withdrawn, assignee("s1", None), cx).unwrap();
+            todos.set_aside(moved_back, true, cx).unwrap();
+            todos.set_aside(sorted_back, true, cx).unwrap();
+        });
+        let all = [kept, updated, assigned, taken, withdrawn, moved_back, sorted, sorted_back];
+        for todo_id in all {
+            make_stale(&todos, todo_id, cx);
+        }
+        assert!(!is_stale(&todos, moved_back, cx), "Off task items never go stale");
+
+        todos.update(cx, |todos, cx| {
+            todos.keep(kept, cx).unwrap();
+            todos.update(updated, &TodoCreator::Human, Some("Updated title"), None, cx).unwrap();
+            todos.assign(assigned, assignee("s1", None), cx).unwrap();
+            todos.take(taken, assignee("s1", None), cx).unwrap();
+            todos.withdraw(withdrawn, cx).unwrap();
+            todos.set_aside(moved_back, false, cx).unwrap();
+        });
+        for todo_id in [kept, updated, assigned, taken, withdrawn, moved_back] {
+            assert!(!is_stale(&todos, todo_id, cx), "#{todo_id} is back in Pick");
+        }
+
+        // The Task Coordinator sorts after every batch; if that counted as a
+        // touch, no item of a coordinated task would ever go stale.
+        assert!(is_stale(&todos, sorted, cx));
+        todos.update(cx, |todos, cx| todos.sort(&scope, &all, &[], cx)).unwrap();
+        assert!(is_stale(&todos, sorted, cx));
+        assert!(is_stale(&todos, sorted_back, cx), "leaving Off task through a sort is no touch either");
+
+        todos
+            .update(cx, |todos, cx| todos.done(kept, TodoCreator::Human, TodoOutcome::Completed, None, cx))
+            .unwrap();
+        assert!(todos.update(cx, |todos, cx| todos.keep(kept, cx)).is_err());
     }
 
     #[test]
@@ -3072,9 +3310,29 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn stale_items_stay_folded_until_one_is_chosen(cx: &mut TestAppContext) {
+        let (todos, go_id, _done_id, _view, cx) = scoped_view(cx);
+        assert_eq!(go_id, 1, "the selector below names item 1");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("todo-text-1-Title").is_some());
+
+        todos.update(cx, |todos, cx| {
+            todos.item_mut(go_id).unwrap().updated_at -= STALE_AFTER;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("todo-text-1-Title").is_none(), "folded under Stale");
+
+        // Sending or closing a choice the user cannot see would be a surprise.
+        todos.update(cx, |todos, cx| todos.set_choice(go_id, Some(TodoChoice::Go), cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("todo-text-1-Title").is_some());
+    }
+
+    #[gpui::test]
     async fn the_view_lists_pick_before_you_do_and_keeps_notes_per_item(cx: &mut TestAppContext) {
         let (todos, go_id, done_id, view, cx) = scoped_view(cx);
-        let titles: Vec<String> = view.read_with(cx, |view, cx| view.open_items(cx).into_iter().map(|item| item.title).collect());
+        let titles: Vec<String> = view.read_with(cx, |view, cx| view.open_items(chrono::Utc::now(), cx).into_iter().map(|item| item.title).collect());
         assert_eq!(titles, vec!["Add tests", "Check the lane"]);
 
         todos.update(cx, |todos, cx| {
