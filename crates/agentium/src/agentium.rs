@@ -532,6 +532,9 @@ pub struct TodoListEntry {
     /// Listed under Off task: not needed to finish the task.
     #[serde(default)]
     pub aside: bool,
+    /// Listed under Stale: a proposal nobody touched for `STALE_AFTER`.
+    #[serde(default)]
+    pub stale: bool,
 }
 
 /// Whom `todo assign` points an item at.
@@ -4525,6 +4528,7 @@ impl AgentiumApp {
             (None, None) => Vec::new(),
         };
         let todos = self.inbox_todos.read(cx);
+        let now = chrono::Utc::now();
         let mut items: Vec<&TodoItem> = todos
             .items()
             .iter()
@@ -4532,7 +4536,7 @@ impl AgentiumApp {
             .collect();
         // Open items in the order Task Overview shows them, so the Task
         // Coordinator sorts from what the user sees.
-        items.sort_by_key(|item| (!item.is_open(), inbox_todo_view::todo_display_key(item)));
+        items.sort_by_key(|item| (!item.is_open(), inbox_todo_view::todo_display_key(item, now)));
         let items = items
             .into_iter()
             .map(|item| TodoListEntry {
@@ -4553,6 +4557,7 @@ impl AgentiumApp {
                     .as_ref()
                     .is_some_and(|asker| item.is_assigned_to(asker)),
                 aside: item.aside,
+                stale: item.is_stale(now),
             })
             .collect();
         let questions = self.inbox_questions.iter()
@@ -5010,9 +5015,10 @@ impl AgentiumApp {
             inbox_todo_view::InboxTodoViewEvent::ItemMenu {
                 todo_id,
                 aside,
+                stale,
                 position,
             } => {
-                self.deploy_todo_item_menu(*todo_id, *aside, *position, view.downgrade(), window, cx);
+                self.deploy_todo_item_menu(*todo_id, *aside, *stale, *position, view.downgrade(), window, cx);
             }
             inbox_todo_view::InboxTodoViewEvent::Assign { todo_id, position } => {
                 self.deploy_assign_menu(*todo_id, *position, window, cx);
@@ -6626,11 +6632,12 @@ impl AgentiumApp {
         cx.notify();
     }
 
-    /// Moves a To do item between its group and Off task.
+    /// Moves a To do item between its group, Stale and Off task.
     fn deploy_todo_item_menu(
         &mut self,
         todo_id: u64,
         aside: bool,
+        stale: bool,
         position: Point<Pixels>,
         view: WeakEntity<inbox_todo_view::InboxTodoView>,
         window: &mut Window,
@@ -6652,6 +6659,24 @@ impl AgentiumApp {
                         let result = this
                             .inbox_todos
                             .update(cx, |todos, cx| todos.withdraw(todo_id, cx));
+                        if let Err(error) = result {
+                            view.update(cx, |view, cx| view.set_error(Some(format!("{error:#}")), cx))
+                                .log_err();
+                        }
+                    }),
+                )
+            } else {
+                menu
+            };
+            let menu = if stale {
+                let view = view.clone();
+                menu.entry(
+                    "Back to Pick",
+                    None,
+                    window.handler_for(&this, move |this, _window, cx| {
+                        let result = this
+                            .inbox_todos
+                            .update(cx, |todos, cx| todos.keep(todo_id, cx));
                         if let Err(error) = result {
                             view.update(cx, |view, cx| view.set_error(Some(format!("{error:#}")), cx))
                                 .log_err();
@@ -10045,7 +10070,7 @@ impl AgentiumApp {
         let colors = cx.theme().colors();
         let status_colors = cx.theme().status();
         let mut rows = HashMap::new();
-        for item in view.read(cx).open_items(cx) {
+        for item in view.read(cx).open_items(chrono::Utc::now(), cx) {
             let restoring = self
                 .pending_todo_restores
                 .get(&item.id)
@@ -10773,7 +10798,8 @@ impl AgentiumApp {
         }
         // One row per task (or task-less arena) that has open items.
         let mut todo_rows: Vec<(task_overview::OverviewScope, InboxTodoRow)> = Vec::new();
-        for item in todos.items().iter().filter(|item| item.is_open() && !item.aside) {
+        let now = chrono::Utc::now();
+        for item in todos.items().iter().filter(|item| item.counts_as_pending(now)) {
             let Some(scope) = self.overview_scope_for_todo(item, cx) else {
                 continue;
             };
@@ -11513,11 +11539,12 @@ impl AgentiumApp {
         paths: &[PathBuf],
         cx: &App,
     ) -> usize {
+        let now = chrono::Utc::now();
         self.inbox_todos
             .read(cx)
             .items()
             .iter()
-            .filter(|item| item.is_open() && !item.aside && todo_scope.contains(item))
+            .filter(|item| item.counts_as_pending(now) && todo_scope.contains(item))
             .count()
             + self
                 .inbox_questions
@@ -12915,7 +12942,7 @@ mod tests {
     // scope and make `#[test]` expand recursively.
     use super::{
         CiCheckEntry, CiFetchGenerations, CiInfo, CiStatus, FinishKey, FinishedTab,
-        InboxCompletion, InboxPullRequest,
+        InboxCompletion, InboxPullRequest, TodoListEntry,
         InboxTab, RecordedTabState,
         age_inbox_records, apply_ci_status, check_assignment_scope, coordinator_request_check,
         next_inbox_id, record_finished_tabs, HubRecord, SerialWriter, hub_record_due,
@@ -12930,6 +12957,25 @@ mod tests {
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
     use uuid::Uuid;
+
+    #[test]
+    fn a_todo_list_entry_from_an_app_without_stale_reads_as_fresh() {
+        // The CLI may be newer than the running app that answers it.
+        let entry: TodoListEntry = serde_json::from_value(serde_json::json!({
+            "id": 1,
+            "kind": "proposal",
+            "state": "open",
+            "title": "Add tests",
+            "detail": null,
+            "condition": null,
+            "arena_name": "zed",
+            "assignees": [],
+            "mine": false,
+        }))
+        .unwrap();
+        assert!(!entry.stale);
+        assert!(!entry.aside);
+    }
 
     #[test]
     fn permission_summary_shows_what_the_tool_touches() {

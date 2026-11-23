@@ -1086,6 +1086,8 @@ fn print_todo_entries(items: &[agentium::TodoListEntry]) {
         let mine = if item.mine { " (yours)" } else { "" };
         let state = if item.aside {
             format!("{state}, off task")
+        } else if item.stale {
+            format!("{state}, stale")
         } else {
             state.to_string()
         };
