@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use gpui::{prelude::*, *};
-use ui::{Button, Clickable as _, Icon, IconSize, Tooltip, h_flex, v_flex};
+use ui::{Disclosure, Icon, IconSize, Tooltip, h_flex};
 
 use crate::{AgentiumApp, inbox_todo_view::InboxTodoView};
 
@@ -69,29 +69,13 @@ impl TaskOverview {
         } else {
             "icons/bot.svg"
         };
-        let message = v_flex()
-            .min_w_0()
-            .flex_1()
-            .gap_1()
-            .child(div().text_sm().child(visible))
-            .when(has_more, |column| {
-                column.child(
-                    Button::new(
-                        SharedString::from(format!("overview-message-{item_id:?}-{label}")),
-                        if expanded { "Show less" } else if has_summary { "Show original" } else { "Show more" },
-                    )
-                    .on_click(move |_, _, cx| {
-                        view.update(cx, |overview, cx| {
-                            if expanded {
-                                overview.expanded_messages.remove(&key);
-                            } else {
-                                overview.expanded_messages.insert(key, text.clone());
-                            }
-                            cx.notify();
-                        })
-                    }),
-                )
-            });
+        let toggle_label = if expanded {
+            "Show less"
+        } else if has_summary {
+            "Show original"
+        } else {
+            "Show more"
+        };
         h_flex()
             .min_w_0()
             .flex_shrink_0()
@@ -104,7 +88,28 @@ impl TaskOverview {
                     .child(Icon::from_path(icon_path).size(IconSize::Custom(rems(1.5))))
                     .tooltip(Tooltip::text(label)),
             )
-            .child(message)
+            .child(div().min_w_0().flex_1().text_sm().child(visible))
+            .when(has_more, |row| {
+                row.child(
+                    div().flex_shrink_0().child(
+                        Disclosure::new(
+                            SharedString::from(format!("overview-message-{item_id:?}-{label}")),
+                            expanded,
+                        )
+                        .tooltip(Tooltip::text(toggle_label))
+                        .on_click(move |_, _, cx| {
+                            view.update(cx, |overview, cx| {
+                                if expanded {
+                                    overview.expanded_messages.remove(&key);
+                                } else {
+                                    overview.expanded_messages.insert(key, text.clone());
+                                }
+                                cx.notify();
+                            })
+                        }),
+                    ),
+                )
+            })
             .into_any_element()
     }
 }
