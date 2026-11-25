@@ -90,6 +90,7 @@ pub use conversation_view::open_markdown_in_workspace;
 pub use conversation_view::{ConversationView, ExternalMessageReadiness, StateChange};
 
 pub struct AgentUiHost {
+    pub should_notify_on_completion: fn(&acp_thread::AcpThread, &App) -> bool,
     pub is_conversation_visible: fn(gpui::EntityId, &gpui::Window, &App) -> bool,
     pub activate_conversation: fn(gpui::EntityId, &mut gpui::Window, &mut App),
     pub spawn_terminal_login:

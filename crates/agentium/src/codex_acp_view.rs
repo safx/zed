@@ -1758,6 +1758,48 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn codex_acp_completion_notification_depends_on_who_started_the_turn(
+        cx: &mut TestAppContext,
+    ) {
+        let (project, workspace, cx) = setup(cx).await;
+        cx.update(|_, cx| crate::init_acp_host(cx));
+        let view = fake_tab(FakeAcpAgentServer::new(), "/arena", project, &workspace, cx);
+        cx.run_until_parked();
+        cx.deactivate_window();
+        let has_popup = |cx: &VisualTestContext| {
+            cx.windows()
+                .iter()
+                .any(|window| window.downcast::<agent_ui::AgentNotification>().is_some())
+        };
+        view.update_in(cx, |view, window, cx| {
+            view.send_message("[from: Reviewer]\nReview done", true, window, cx)
+        })
+        .expect("send peer message");
+        cx.run_until_parked();
+        assert!(!has_popup(cx));
+
+        let thread = thread(&view, cx);
+        thread
+            .update(cx, |thread, cx| thread.send_raw("Run the tests", cx))
+            .await
+            .expect("send user request");
+        cx.run_until_parked();
+        assert!(has_popup(cx));
+
+        view.update(cx, |view, cx| {
+            view.conversation
+                .update(cx, |conversation, cx| conversation.dismiss_notifications(cx));
+            view.suppress_completion_notifications(cx);
+        });
+        thread
+            .update(cx, |thread, cx| thread.send_raw("Summarize this batch", cx))
+            .await
+            .expect("send coordinator request");
+        cx.run_until_parked();
+        assert!(!has_popup(cx));
+    }
+
+    #[gpui::test]
     async fn codex_acp_stale_completion_does_not_finish_a_new_turn(cx: &mut TestAppContext) {
         let (project, workspace, cx) = setup(cx).await;
         let view = fake_tab(FakeAcpAgentServer::new(), "/arena", project, &workspace, cx);
