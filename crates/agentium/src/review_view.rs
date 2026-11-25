@@ -26,7 +26,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use ui::{
     ActiveTheme, Button, ButtonCommon, ButtonStyle, Clickable, Color, ContextMenu, Disableable,
-    FluentBuilder, Icon, IconName, LabelSize, Toggleable, Tooltip, h_flex, v_flex,
+    Disclosure, FluentBuilder, Icon, IconName, LabelSize, StyledTypography, Toggleable, Tooltip,
+    h_flex, v_flex,
 };
 use util::ResultExt as _;
 use util::rel_path::RelPath;
@@ -46,7 +47,7 @@ actions!(
 // context lines on each side unless a reading plan narrows it.
 const READING_CONTEXT_LINES: u32 = 3;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct CommentTarget {
     path: String,
     line: u32,
@@ -100,6 +101,18 @@ struct Finding {
     verdict: Option<String>,
     #[serde(default)]
     category: Option<String>,
+    #[serde(default)]
+    score: Option<Score>,
+}
+
+/// S/M/L axes written by prism's verify stage.
+#[derive(serde::Deserialize, Clone)]
+struct Score {
+    severity: String,
+    impact: String,
+    effort: String,
+    #[serde(default)]
+    rationale: Option<String>,
 }
 
 #[derive(serde::Deserialize, Default)]
@@ -458,6 +471,7 @@ pub struct ReviewView {
     // Buffer-level folds survive `rebuild_splittable`, which otherwise starts
     // every group with a fresh DisplayMap.
     folded_buffers: HashSet<BufferId>,
+    collapsed_findings: HashSet<CommentTarget>,
     splittable: Entity<SplittableEditor>,
     project: Entity<Project>,
     language_registry: Arc<LanguageRegistry>,
@@ -548,6 +562,17 @@ impl ReviewView {
         .detach();
     }
 
+    fn toggle_finding(&mut self, target: CommentTarget, cx: &mut Context<Self>) {
+        if !self.collapsed_findings.remove(&target) {
+            self.collapsed_findings.insert(target);
+        }
+        self.splittable
+            .read(cx)
+            .rhs_editor()
+            .clone()
+            .update(cx, |_, cx| cx.notify());
+    }
+
     fn set_active_group(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index == self.active_group || index >= self.item.read(cx).groups.len() {
             return;
@@ -591,6 +616,7 @@ impl ReviewView {
             &self.item,
             self.active_group,
             self.show_reading,
+            &self.collapsed_findings,
             &self.project,
             &self.language_registry,
             weak_review,
@@ -880,6 +906,7 @@ impl ProjectItem for ReviewView {
             &item,
             0,
             false,
+            &HashSet::new(),
             &project,
             &language_registry,
             weak_review,
@@ -892,6 +919,7 @@ impl ProjectItem for ReviewView {
             active_group: 0,
             show_reading: false,
             folded_buffers: HashSet::new(),
+            collapsed_findings: HashSet::new(),
             splittable,
             project,
             language_registry,
@@ -1002,6 +1030,7 @@ fn build_splittable_for_group(
     item: &Entity<ReviewItem>,
     group_index: usize,
     show_reading: bool,
+    collapsed_findings: &HashSet<CommentTarget>,
     project: &Entity<Project>,
     language_registry: &Arc<LanguageRegistry>,
     weak_review: WeakEntity<ReviewView>,
@@ -1078,6 +1107,7 @@ fn build_splittable_for_group(
             &rhs_multibuffer,
             &path_to_loaded,
             &findings_for_tab,
+            collapsed_findings,
             language_registry,
             weak_review,
             cx,
@@ -1086,7 +1116,7 @@ fn build_splittable_for_group(
     } else {
         let language_registry = language_registry.clone();
         let inserted = Rc::new(Cell::new(false));
-        Some(cx.observe(&splittable, move |_this, splittable, cx| {
+        Some(cx.observe(&splittable, move |this, splittable, cx| {
             if inserted.get() {
                 return;
             }
@@ -1099,6 +1129,7 @@ fn build_splittable_for_group(
                 &rhs_multibuffer,
                 &path_to_loaded,
                 &findings_for_tab,
+                &this.collapsed_findings,
                 &language_registry,
                 weak_review.clone(),
                 cx,
@@ -1114,6 +1145,7 @@ fn insert_review_blocks(
     rhs_multibuffer: &Entity<MultiBuffer>,
     path_to_loaded: &HashMap<String, (Entity<Buffer>, Entity<BufferDiff>)>,
     findings: &[Finding],
+    collapsed_findings: &HashSet<CommentTarget>,
     language_registry: &Arc<LanguageRegistry>,
     weak_review: WeakEntity<ReviewView>,
     cx: &mut Context<ReviewView>,
@@ -1122,7 +1154,7 @@ fn insert_review_blocks(
     let mut blocks: Vec<BlockProperties<multi_buffer::Anchor>> = Vec::new();
 
     let mut path_to_snapshot: HashMap<&str, BufferSnapshot> = HashMap::new();
-    for finding in findings {
+    for (index, finding) in findings.iter().enumerate() {
         let Some((buffer, _)) = path_to_loaded.get(finding.file.as_str()) else {
             log::warn!(
                 "review: skipping finding {}:{}: path not loaded",
@@ -1170,15 +1202,24 @@ fn insert_review_blocks(
                 cx,
             )
         });
-        let verdict = parse_verdict(finding.verdict.as_deref());
-        let category = finding.category.clone().map(SharedString::from);
-        let height = estimate_block_height(&body);
-
-        let markdown_for_render = markdown.clone();
-        let target = CommentTarget {
-            path: finding.file.clone(),
-            line: finding.line,
-            body,
+        let comment = ReviewComment {
+            index,
+            verdict: parse_verdict(finding.verdict.as_deref()),
+            category: finding.category.clone().map(SharedString::from),
+            score: finding.score.clone(),
+            preview: one_line_preview(&body).into(),
+            markdown,
+            target: CommentTarget {
+                path: finding.file.clone(),
+                line: finding.line,
+                body,
+            },
+        };
+        // The editor resizes blocks to their rendered height; this only avoids a jump on first paint.
+        let height = if collapsed_findings.contains(&comment.target) {
+            2
+        } else {
+            estimate_block_height(&comment.target.body)
         };
         let weak_review = weak_review.clone();
         blocks.push(BlockProperties {
@@ -1187,14 +1228,7 @@ fn insert_review_blocks(
             style: BlockStyle::Sticky,
             priority: 1,
             render: Arc::new(move |bcx: &mut BlockContext| {
-                render_review_comment(
-                    verdict,
-                    category.clone(),
-                    markdown_for_render.clone(),
-                    weak_review.clone(),
-                    target.clone(),
-                    bcx,
-                )
+                render_review_comment(&comment, &weak_review, bcx)
             }),
         });
     }
@@ -1250,23 +1284,49 @@ fn verdict_label(verdict: Verdict) -> &'static str {
     }
 }
 
-fn render_review_comment(
+#[derive(Clone)]
+struct ReviewComment {
+    index: usize,
     verdict: Verdict,
     category: Option<SharedString>,
+    score: Option<Score>,
+    preview: SharedString,
     markdown: Entity<Markdown>,
-    weak_review: WeakEntity<ReviewView>,
     target: CommentTarget,
+}
+
+/// The same notation as prism's own CLI output.
+fn score_label(score: &Score) -> String {
+    format!(
+        "sev:{} imp:{} eff:{}",
+        score.severity, score.impact, score.effort
+    )
+}
+
+fn one_line_preview(body: &str) -> String {
+    body.replace('`', "")
+        .replace("**", "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn render_review_comment(
+    comment: &ReviewComment,
+    weak_review: &WeakEntity<ReviewView>,
     bcx: &mut BlockContext,
 ) -> AnyElement {
     let cx = &*bcx.app;
+    let collapsed = weak_review
+        .upgrade()
+        .is_some_and(|review| review.read(cx).collapsed_findings.contains(&comment.target));
     let status = cx.theme().status();
     let colors = cx.theme().colors();
-    let (verdict_color, bg) = match verdict {
+    let (verdict_color, bg) = match comment.verdict {
         Verdict::Confirmed => (status.error, status.error_background),
         Verdict::Plausible => (status.warning, status.warning_background),
         Verdict::Unlabeled => (status.info, status.info_background),
     };
-    let style = diagnostics_markdown_style(bcx.window, cx);
 
     let mut header_row = h_flex().gap_2().items_center().child(
         div()
@@ -1276,9 +1336,9 @@ fn render_review_comment(
             .text_color(colors.background)
             .text_xs()
             .font_weight(FontWeight::SEMIBOLD)
-            .child(verdict_label(verdict)),
+            .child(verdict_label(comment.verdict)),
     );
-    if let Some(category) = category {
+    if let Some(category) = comment.category.clone() {
         header_row = header_row.child(
             div()
                 .text_xs()
@@ -1286,7 +1346,42 @@ fn render_review_comment(
                 .child(category),
         );
     }
+    if let Some(score) = &comment.score {
+        header_row = header_row.child(
+            div()
+                .id(("review-comment-score", comment.index))
+                .flex_shrink_0()
+                .text_xs()
+                .text_color(colors.text_muted)
+                .child(score_label(score))
+                .when_some(score.rationale.clone(), |score, rationale| {
+                    score.tooltip(Tooltip::text(rationale))
+                }),
+        );
+    }
+    header_row = header_row
+        .child(div().flex_1().min_w_0().when(collapsed, |preview| {
+            preview
+                .truncate()
+                .font_ui(cx)
+                .text_color(colors.editor_foreground)
+                .child(comment.preview.clone())
+        }))
+        .child(
+            Disclosure::new(("review-comment-toggle", comment.index), !collapsed).on_click({
+                let weak_review = weak_review.clone();
+                let target = comment.target.clone();
+                move |_, _, cx| {
+                    weak_review
+                        .update(cx, |review, cx| review.toggle_finding(target.clone(), cx))
+                        .log_err();
+                }
+            }),
+        );
 
+    let style = (!collapsed).then(|| diagnostics_markdown_style(bcx.window, cx));
+    let target = comment.target.clone();
+    let weak_review = weak_review.clone();
     div()
         .pl_2()
         .pr_2()
@@ -1310,13 +1405,17 @@ fn render_review_comment(
                 .log_err();
         })
         .child(header_row)
-        .child(MarkdownElement::new(markdown, style).code_block_renderer(
-            CodeBlockRenderer::Default {
-                copy_button_visibility: CopyButtonVisibility::Hidden,
-                wrap_button_visibility: WrapButtonVisibility::Hidden,
-                border: false,
-            },
-        ))
+        .when_some(style, |block, style| {
+            block.child(
+                MarkdownElement::new(comment.markdown.clone(), style).code_block_renderer(
+                    CodeBlockRenderer::Default {
+                        copy_button_visibility: CopyButtonVisibility::Hidden,
+                        wrap_button_visibility: WrapButtonVisibility::Hidden,
+                        border: false,
+                    },
+                ),
+            )
+        })
         .into_any_element()
 }
 
@@ -1325,7 +1424,8 @@ mod tests {
     // No `use super::*`: it would pull in `gpui::test` and shadow `#[test]`.
     use super::{
         Finding, OverrideHunk, PathRanges, ReviewDocument, ReviewHunk, ShowBlock,
-        carry_folded_buffers, finding_body, raw_ranges, reading_ranges,
+        carry_folded_buffers, finding_body, one_line_preview, raw_ranges, reading_ranges,
+        score_label,
     };
     use anyhow::Context as _;
     use language::BufferId;
@@ -1361,7 +1461,8 @@ mod tests {
           "hunks": [{"path": "a.ts", "new_start": 1, "new_lines": 211}],
           "findings": [
             {"file": "a.ts", "line": 41, "summary": "dup", "failure_scenario": "lost"},
-            {"file": "a.ts", "line": 118, "summary": "race", "verdict": "CONFIRMED", "category": "correctness"}
+            {"file": "a.ts", "line": 118, "summary": "race", "verdict": "CONFIRMED", "category": "correctness",
+             "score": {"severity": "M", "impact": "S", "effort": "L", "rationale": "why"}}
           ],
           "reading": {
             "summary": "R",
@@ -1391,6 +1492,10 @@ mod tests {
         assert_eq!(store.findings.len(), 2);
         assert_eq!(store.findings[0].verdict, None);
         assert_eq!(store.findings[1].category.as_deref(), Some("correctness"));
+        assert!(store.findings[0].score.is_none());
+        let score = store.findings[1].score.as_ref().context("score missing")?;
+        assert_eq!(score_label(score), "sev:M imp:S eff:L");
+        assert_eq!(score.rationale.as_deref(), Some("why"));
         let reading = store.reading.as_ref().context("reading missing")?;
         assert_eq!(reading.summary.as_deref(), Some("R"));
         assert_eq!(reading.override_hunks[0].show.len(), 2);
@@ -1405,6 +1510,16 @@ mod tests {
     }
 
     #[test]
+    fn one_line_preview_joins_lines_and_drops_markdown_markers() {
+        assert_eq!(
+            one_line_preview(
+                "`PLAN_CREDIT_MAP` が\n別のリストです。\n\n**Failure scenario:** 外れます。"
+            ),
+            "PLAN_CREDIT_MAP が 別のリストです。 Failure scenario: 外れます。"
+        );
+    }
+
+    #[test]
     fn finding_body_appends_scenario() {
         let finding = Finding {
             file: "a.ts".into(),
@@ -1413,6 +1528,7 @@ mod tests {
             failure_scenario: Some("f".into()),
             verdict: None,
             category: None,
+            score: None,
         };
         assert_eq!(finding_body(&finding), "s\n\n**Failure scenario:** f");
         let bare = Finding {
