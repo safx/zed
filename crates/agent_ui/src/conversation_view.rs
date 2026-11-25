@@ -2409,7 +2409,12 @@ impl ConversationView {
                 // Skip notifying when a queued message was just auto-sent: the agent
                 // is not actually idle and a notification here would fire just before the
                 // next turn starts.
-                if !sent_queued_message && self.completion_notifications_enabled {
+                if !sent_queued_message
+                    && self.completion_notifications_enabled
+                    && cx.try_global::<crate::AgentUiHost>().is_none_or(|host| {
+                        (host.should_notify_on_completion)(thread.read(cx), cx)
+                    })
+                {
                     let used_tools = thread.read(cx).used_tools_since_last_user_message();
                     self.notify_with_sound(
                         if used_tools {

@@ -682,14 +682,7 @@ fn observe_answer_streak(streak: &mut AnswerStreak, turn: &str, request: &str) {
 /// tag before the sender line is skipped. Anyone faking that wrapper only
 /// keeps the answer limit from resetting.
 fn started_by_hub(request: &str) -> bool {
-    let mut text = request.trim_start();
-    if text.starts_with('<')
-        && let Some((tag, rest)) = text.split_once('>')
-        && tag.contains("pasted_content")
-    {
-        text = rest.trim_start();
-    }
-    text.starts_with(HUB_FROM_LINE)
+    crate::prompt_content(request).starts_with(HUB_FROM_LINE)
 }
 
 /// What a coordinator's tab allows right now.
@@ -1155,7 +1148,7 @@ impl AgentiumApp {
         });
     }
 
-    fn is_coordinator_session(&self, session: &str, cx: &App) -> bool {
+    pub(super) fn is_coordinator_session(&self, session: &str, cx: &App) -> bool {
         self.coordinators
             .read(cx)
             .saved

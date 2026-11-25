@@ -45,7 +45,7 @@ pub(crate) enum ArenaEvent {
     ActiveItemChanged,
     TerminalKeyInput { shell_pid: u32 },
     /// The agent state read from the terminal title changed.
-    TerminalTitleState { shell_pid: u32, state: TitleState },
+    TerminalTitleState { item_id: EntityId, shell_pid: u32, state: TitleState },
 }
 
 /// Agent state read from a terminal's OSC 0 title.
@@ -991,8 +991,8 @@ impl Arena {
 
     fn handle_key_input(
         &mut self,
-        _event: &KeyDownEvent,
-        _window: &mut Window,
+        event: &KeyDownEvent,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(terminal_view) = self
@@ -1010,6 +1010,19 @@ impl Arena {
         else {
             return;
         };
+
+        if event.keystroke.key == "enter"
+            && !event.keystroke.modifiers.modified()
+            && terminal_view.focus_handle(cx).is_focused(window)
+            && !self.session_state.permission_shell_pids.borrow().contains(&pid)
+            && let Some(info) = self
+                .session_state
+                .terminal_pid_cache
+                .borrow_mut()
+                .get_mut(&terminal_view.entity_id())
+        {
+            info.agent_submitted = false;
+        }
 
         // Claude session clearing routes through AgentiumApp (via event) because
         // claude_sessions state lives there. Non-Claude task acknowledgment is
@@ -1085,7 +1098,7 @@ impl Arena {
         };
         if watch.state != state {
             watch.state = state;
-            cx.emit(ArenaEvent::TerminalTitleState { shell_pid, state });
+            cx.emit(ArenaEvent::TerminalTitleState { item_id: entity_id, shell_pid, state });
         }
     }
 
@@ -1144,6 +1157,7 @@ impl Arena {
                             crate::TerminalPidInfo {
                                 pid: shell_pid,
                                 is_task_terminal: terminal.task().is_some(),
+                                agent_submitted: false,
                             },
                         );
                         self.watch_terminal_title(tv.entity_id(), shell_pid, terminal_entity, cx);
@@ -1159,6 +1173,7 @@ impl Arena {
                     if let Some(watch) = self.terminal_title_watches.remove(&tv.entity_id()) {
                         if watch.state != TitleState::Empty {
                             cx.emit(ArenaEvent::TerminalTitleState {
+                                item_id: tv.entity_id(),
                                 shell_pid: watch.shell_pid,
                                 state: TitleState::Empty,
                             });

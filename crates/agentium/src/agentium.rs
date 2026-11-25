@@ -110,6 +110,19 @@ actions!(agentium, [NewClaudeCode, NewCodexAcp, ResumeCodexConversation, NewDiff
 
 pub fn init_acp_host(cx: &mut App) {
     cx.set_global(agent_ui::AgentUiHost {
+        should_notify_on_completion: |thread, cx| {
+            thread
+                .entries()
+                .iter()
+                .rev()
+                .find_map(|entry| match entry {
+                    acp_thread::AgentThreadEntry::UserMessage(message) => {
+                        Some(!is_agent_message(&message.content.to_markdown(cx)))
+                    }
+                    _ => None,
+                })
+                .unwrap_or(true)
+        },
         is_conversation_visible: |conversation_id, window, cx| {
             let Some(application) = window.root::<AgentiumApp>().flatten() else {
                 return false;
@@ -311,6 +324,57 @@ fn with_from_line(from: &str, text: &str) -> String {
     }
 }
 
+/// Claude's prompt hook can wrap a paste in an opening and closing tag,
+/// including a literal backslash before the tag name.
+fn prompt_content(request: &str) -> &str {
+    let request = request.trim();
+    if let Some(tag) = request
+        .strip_prefix("<\\pasted_content")
+        .or_else(|| request.strip_prefix("<pasted_content"))
+        && tag.starts_with([' ', '>'])
+        && let Some((_, body)) = tag.split_once('>')
+    {
+        return body
+            .split_once("<\\/pasted_content")
+            .or_else(|| body.split_once("</pasted_content"))
+            .map_or(body, |(contents, _)| contents)
+            .trim();
+    }
+    request
+}
+
+fn is_agent_message(request: &str) -> bool {
+    let request = prompt_content(request);
+    let first_line = request.lines().next().unwrap_or_default().trim_end();
+    if let Some(sender) = first_line
+        .strip_prefix("[from: ")
+        .and_then(|text| text.strip_suffix(']'))
+    {
+        return !sender.is_empty() && !sender.contains(']') && sender != "Task Overview";
+    }
+    let Some((tag, body)) = first_line.split_once('>') else {
+        return false;
+    };
+    (tag.starts_with("<agent-message from=")
+        && (body.is_empty() || request.ends_with("</agent-message>")))
+        || (tag.starts_with("<teammate-message teammate_id=")
+            && (body.is_empty() || request.ends_with("</teammate-message>")))
+}
+
+fn completion_notification_text<'a>(title: &'a str, caption: &'a str) -> (&'a str, Option<&'a str>) {
+    fn first_content_line(text: &str) -> Option<&str> {
+        prompt_content(text)
+            .lines()
+            .map(str::trim)
+            .find(|line| !matches!(*line, "" | "…" | "..." | "[from: Task Overview]"))
+    }
+    let result = first_content_line(caption);
+    match first_content_line(title) {
+        Some(title) => (title, Some(result.unwrap_or("Finished"))),
+        None => (result.unwrap_or("Finished"), None),
+    }
+}
+
 /// The sender shown in the `[from: ...]` line: a tab verified from the
 /// kernel-reported peer ancestry bare, otherwise the claimed `--from` (or
 /// `unknown`) marked `(unverified)`. Names lose `]` and control characters so
@@ -495,6 +559,7 @@ struct BadgeEntryInfo {
     item: Box<dyn workspace::ItemHandle>,
     primary: String,
     secondary: String,
+    notify_on_completion: bool,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -1079,6 +1144,8 @@ struct InboxEntries {
 pub(crate) struct TerminalPidInfo {
     pub pid: u32,
     pub is_task_terminal: bool,
+    /// A title-only terminal reports when it finishes, but not which prompt it ran.
+    pub agent_submitted: bool,
 }
 
 #[derive(Clone)]
@@ -2052,8 +2119,8 @@ impl AgentiumApp {
                     ArenaEvent::TerminalKeyInput { shell_pid } => {
                         this.clear_session_for_shell_pid(*shell_pid, cx);
                     }
-                    ArenaEvent::TerminalTitleState { shell_pid, state } => {
-                        this.handle_terminal_title_state(*shell_pid, *state, cx);
+                    ArenaEvent::TerminalTitleState { item_id, shell_pid, state } => {
+                        this.handle_terminal_title_state(*item_id, *shell_pid, *state, cx);
                     }
                 },
             );
@@ -3885,6 +3952,15 @@ impl AgentiumApp {
             .ok_or_else(|| anyhow::anyhow!("tab {title:?} cannot receive messages"))?;
         let terminal = terminal_view.read(cx).terminal().clone();
         self.ensure_safe_message_target(&title, terminal.read(cx))?;
+        if submit
+            && let Some(info) = self
+                .session_state
+                .terminal_pid_cache
+                .borrow_mut()
+                .get_mut(&item.item_id())
+        {
+            info.agent_submitted = text.is_empty() || is_agent_message(text);
+        }
         terminal.update(cx, |terminal, cx| {
             // `paste` brackets the text only when `last_content` says the
             // program asked for bracketed paste, and `last_content` is
@@ -5257,9 +5333,8 @@ impl AgentiumApp {
                         .as_ref()
                         .map_or(0, |view| view.read(cx).finished_turns()),
                 };
-                // ACP tabs pop up their own notification from the conversation view.
-                let notify = self.coordinator_provider_for_item(info.item.as_ref(), cx).is_none()
-                    && acp_view.is_none()
+                let notify = info.notify_on_completion
+                    && self.coordinator_provider_for_item(info.item.as_ref(), cx).is_none()
                     && !self.is_tab_in_view(&arena.downgrade(), &info.pane, item_id, cx);
                 finished.push(FinishedTab {
                     item_id,
@@ -5441,16 +5516,9 @@ impl AgentiumApp {
         };
         // A newer completion replaces the previous pop-up instead of stacking.
         self.dismiss_completion_notifications(cx);
-        let title = if title.trim().is_empty() {
-            arena_name.clone()
-        } else {
-            truncate_for_menu(&title)
-        };
-        let caption = if caption.trim().is_empty() {
-            "Finished".to_string()
-        } else {
-            truncate_for_menu(&caption)
-        };
+        let (title, caption) = completion_notification_text(&title, &caption);
+        let title = SharedString::from(util::truncate_and_trailoff(title, 120));
+        let caption = caption.map(|line| SharedString::from(util::truncate_and_trailoff(line, 120)));
         for screen in screens {
             let options = agent_ui::AgentNotification::window_options(screen, cx);
             let Some(window) = cx
@@ -5458,7 +5526,7 @@ impl AgentiumApp {
                     cx.new(|_cx| {
                         agent_ui::AgentNotification::new(
                             title.clone(),
-                            Some(caption.clone().into()),
+                            caption.clone(),
                             IconName::ZedAssistant,
                             Some(arena_name.clone()),
                         )
@@ -6913,6 +6981,7 @@ impl AgentiumApp {
 
     fn handle_terminal_title_state(
         &mut self,
+        item_id: EntityId,
         shell_pid: u32,
         state: TitleState,
         cx: &mut Context<Self>,
@@ -6953,6 +7022,13 @@ impl AgentiumApp {
             // may not render, and that is when the notification matters.
             self.sync_inbox_completions(cx);
             cx.notify();
+        }
+        if (state == TitleState::Empty
+            || (state == TitleState::Idle
+                && self.title_driven_states.get(&shell_pid) == Some(&ClaudeSessionState::Completed)))
+            && let Some(info) = self.session_state.terminal_pid_cache.borrow_mut().get_mut(&item_id)
+        {
+            info.agent_submitted = false;
         }
     }
 
@@ -7053,25 +7129,36 @@ impl AgentiumApp {
                     Some(p) if pids.contains(&p) => p,
                     _ => continue,
                 };
-                let (primary, secondary) = self
+                let (primary, secondary, notify_on_completion) = self
                     .claude_sessions
-                    .values()
-                    .find(|s| {
+                    .iter()
+                    .find(|(_, s)| {
                         s.effective_state() == state
                             && s.ancestor_pids.contains(&pid)
                     })
-                    .map(|s| (s.user_prompt.clone(), s.status_message.clone()))
+                    .map(|(session_id, session)| {
+                        (
+                            session.user_prompt.clone(),
+                            session.status_message.clone(),
+                            !is_agent_message(&session.user_prompt)
+                                && !self.is_coordinator_session(session_id, cx),
+                        )
+                    })
                     // Title-driven agents (Codex) have no hook data; their
                     // title carries the thread name and project instead.
                     .unwrap_or_else(|| {
                         let title = tv.read(cx).terminal().read(cx).breadcrumb_text.clone();
-                        (title, String::new())
+                        let notify = self.session_state.terminal_pid_cache.borrow()
+                            .get(&tv.entity_id())
+                            .is_none_or(|info| !info.agent_submitted);
+                        (title, String::new(), notify)
                     });
                 infos.push(BadgeEntryInfo {
                     pane: pane.clone(),
                     item: Box::new(tv),
                     primary,
                     secondary,
+                    notify_on_completion,
                 });
             }
         }
@@ -7200,6 +7287,7 @@ impl AgentiumApp {
                 item: Box::new(c.terminal_view),
                 primary: name.to_owned(),
                 secondary: format!("PID {}", c.live_pid),
+                notify_on_completion: false,
             });
         }
         infos
@@ -7330,6 +7418,8 @@ fn codex_badge_entries(
                     pane: pane.clone(),
                     primary: workspace::Item::tab_content_text(view.read(cx), 0, cx).to_string(),
                     secondary: "Codex (ACP)".to_owned(),
+                    // The ACP conversation owns its pop-ups and their View action.
+                    notify_on_completion: false,
                     item: Box::new(view),
                 });
             }
@@ -13630,6 +13720,48 @@ mod tests {
             "[from: Codex (unverified)]\n[from: Claude]\nhi"
         );
         assert_eq!(with_from_line("Codex", ""), "");
+    }
+
+    #[test]
+    fn completion_notification_uses_the_first_content_line() {
+        use super::completion_notification_text;
+        assert_eq!(
+            completion_notification_text(
+                "\n\n<\\pasted_content id=\"545b\">\n  1317 を修正して\n詳細\n<\\/pasted_content id=\"545b\">",
+                "1317 を完了しました。",
+            ),
+            ("1317 を修正して", Some("1317 を完了しました。")),
+        );
+        assert_eq!(
+            completion_notification_text("\n依頼です。続きです。", " \n 完了。"),
+            ("依頼です。続きです。", Some("完了。")),
+        );
+        assert_eq!(
+            completion_notification_text("…", "1317 を完了しました。"),
+            ("1317 を完了しました。", None),
+        );
+        assert_eq!(completion_notification_text(" \n", ""), ("Finished", None));
+    }
+
+    #[test]
+    fn completion_notification_identifies_agent_messages_by_the_opening_line() {
+        use super::is_agent_message;
+        for request in [
+            "<agent-message from=\"abc\">\n[Subagent hand-back] Done\n</agent-message>",
+            "<teammate-message teammate_id=\"reviewer\">Done</teammate-message>",
+            "[from: Reviewer (unverified)]\nReviewed",
+            "\n\n<\\pasted_content id=\"545b\">\n[from: Task Coordinator]\nAnswer\n<\\/pasted_content>",
+        ] {
+            assert!(is_agent_message(request), "{request}");
+        }
+        for request in [
+            "[from: Task Overview]\nGo: Fix the bug",
+            "Investigate this notification:\n<agent-message from=\"abc\">",
+            "<agent-message from=\"abc\"> が見出しに出る理由を調べて",
+            "Explain the [from: Reviewer] prefix",
+        ] {
+            assert!(!is_agent_message(request), "{request}");
+        }
     }
 
     #[test]
