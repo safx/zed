@@ -278,6 +278,8 @@ fn send_button_label(choices: impl IntoIterator<Item = TodoChoice>) -> &'static 
 /// The message one agent receives for the items the user sent it with Go.
 /// Items are named by id and title: the agent lists them with `todo list`
 /// and closes them with `todo done <id>`.
+pub(crate) const TODO_REQUEST_HEADER: &str = "To do";
+
 pub(crate) fn todo_request_message(items: &[(&TodoItem, Option<&str>)]) -> String {
     let blocks: Vec<String> = items
         .iter()
@@ -293,7 +295,7 @@ pub(crate) fn todo_request_message(items: &[(&TodoItem, Option<&str>)]) -> Strin
         })
         .collect();
     format!(
-        "To do\n{}\n\nRun `agentium todo done <id>` for each item once it is finished.",
+        "{TODO_REQUEST_HEADER}\n{}\n\nRun `agentium todo done <id>` for each item once it is finished.",
         blocks.join("\n\n")
     )
 }
