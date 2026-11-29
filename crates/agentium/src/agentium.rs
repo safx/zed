@@ -361,13 +361,28 @@ fn is_agent_message(request: &str) -> bool {
             && (body.is_empty() || request.ends_with("</teammate-message>")))
 }
 
+const ANSWER_HEADER: &str = "Answer to your `agentium todo ask` question.";
+
+fn content_lines(text: &str) -> impl Iterator<Item = &str> {
+    prompt_content(text).lines().map(str::trim).filter(|line| {
+        // Agentium's own headers open every request of their kind alike, so
+        // they cannot tell one turn from another.
+        !matches!(
+            *line,
+            "" | "…"
+                | "..."
+                | "[from: Task Overview]"
+                | inbox_todo_view::TODO_REQUEST_HEADER
+                | ANSWER_HEADER
+        )
+    })
+}
+
+fn first_content_line(text: &str) -> Option<&str> {
+    content_lines(text).next()
+}
+
 fn completion_notification_text<'a>(title: &'a str, caption: &'a str) -> (&'a str, Option<&'a str>) {
-    fn first_content_line(text: &str) -> Option<&str> {
-        prompt_content(text)
-            .lines()
-            .map(str::trim)
-            .find(|line| !matches!(*line, "" | "…" | "..." | "[from: Task Overview]"))
-    }
     let result = first_content_line(caption);
     match first_content_line(title) {
         Some(title) => (title, Some(result.unwrap_or("Finished"))),
@@ -5727,7 +5742,7 @@ impl AgentiumApp {
         let text = with_from_line(
             sender,
             &format!(
-                "Answer to your `agentium todo ask` question.\nQuestion: {}\nAnswer: {answer}",
+                "{ANSWER_HEADER}\nQuestion: {}\nAnswer: {answer}",
                 self.inbox_questions[position].question
             ),
         );
@@ -7307,11 +7322,7 @@ impl AgentiumApp {
             for info in terminal_infos {
                 let pane = info.pane.clone();
                 let item = info.item.clone();
-                let primary_label = if info.primary.is_empty() {
-                    "(no prompt)".to_string()
-                } else {
-                    truncate_for_menu(&info.primary)
-                };
+                let primary_label = prompt_label(&info.primary);
                 let secondary_label = truncate_for_menu(&info.secondary);
 
                 menu = menu.custom_entry(
@@ -7428,14 +7439,33 @@ fn codex_badge_entries(
     entries
 }
 
-fn truncate_for_menu(s: &str) -> String {
-    for (i, ch) in s.char_indices() {
-        if i >= 100 || ch == '\n' || ch == '\u{3002}' {
-            let end = if ch == '\n' { i } else { i + ch.len_utf8() };
-            return format!("{} \u{2026}", &s[..end]);
-        }
+fn truncate_for_menu(text: &str) -> String {
+    let mut lines = content_lines(text);
+    let Some(line) = lines.next() else {
+        return String::new();
+    };
+    let end = line
+        .char_indices()
+        .find_map(|(index, character)| match character {
+            '\u{3002}' => Some(index + character.len_utf8()),
+            _ if index >= 100 => Some(index),
+            _ => None,
+        })
+        .unwrap_or(line.len());
+    if end < line.len() || lines.next().is_some() {
+        format!("{} \u{2026}", &line[..end])
+    } else {
+        line.to_string()
     }
-    s.to_string()
+}
+
+fn prompt_label(prompt: &str) -> String {
+    let label = truncate_for_menu(prompt);
+    if label.is_empty() {
+        "(no prompt)".to_string()
+    } else {
+        label
+    }
 }
 
 fn render_arena_pill(
@@ -7463,11 +7493,7 @@ fn render_badge_tooltip(entries: &[BadgeEntryInfo], cx: &App) -> AnyElement {
     let hidden = entries.len() - shown;
     let mut column = v_flex().gap_1();
     for entry in &entries[..shown] {
-        let primary = if entry.primary.is_empty() {
-            "(no prompt)".to_string()
-        } else {
-            truncate_for_menu(&entry.primary)
-        };
+        let primary = prompt_label(&entry.primary);
         let secondary = truncate_for_menu(&entry.secondary);
         column = column.child(
             v_flex()
@@ -11069,11 +11095,7 @@ impl AgentiumApp {
                         is_active,
                         permission,
                     } = entry;
-                    let primary = if info.primary.is_empty() {
-                        "(no prompt)".to_string()
-                    } else {
-                        truncate_for_menu(&info.primary)
-                    };
+                    let primary = prompt_label(&info.primary);
                     let secondary = if info.secondary.is_empty() {
                         arena_name
                     } else {
@@ -11242,11 +11264,7 @@ impl AgentiumApp {
         let colors = cx.theme().colors().clone();
         let error_color = cx.theme().status().error;
         let completion_id = row.id;
-        let title = if row.title.is_empty() {
-            "(no prompt)".to_string()
-        } else {
-            truncate_for_menu(&row.title)
-        };
+        let title = prompt_label(&row.title);
         let mut detail = format!(
             "{} · {}",
             row.completed_at.with_timezone(&chrono::Local).format("%m-%d %H:%M"),
@@ -13741,6 +13759,49 @@ mod tests {
             ("1317 を完了しました。", None),
         );
         assert_eq!(completion_notification_text(" \n", ""), ("Finished", None));
+        assert_eq!(
+            completion_notification_text(
+                "[from: Task Overview]\nTo do\nGo: #12 Add tests\n  Note: with the Failed lane\n\nRun `agentium todo done <id>`",
+                "",
+            ),
+            ("Go: #12 Add tests", Some("Finished")),
+        );
+        assert_eq!(
+            completion_notification_text(
+                "[from: Task Overview]\nAnswer to your `agentium todo ask` question.\nQuestion: Which DB?\nAnswer: Postgres",
+                "",
+            ),
+            ("Question: Which DB?", Some("Finished")),
+        );
+    }
+
+    #[test]
+    fn menu_labels_mark_only_text_that_continues() {
+        use super::{prompt_label, truncate_for_menu};
+        assert_eq!(
+            truncate_for_menu("1317 を完了しました。"),
+            "1317 を完了しました。"
+        );
+        assert_eq!(truncate_for_menu("依頼です。続きです。"), "依頼です。 …");
+        assert_eq!(truncate_for_menu("Fix the bug\n\nDetails"), "Fix the bug …");
+        assert_eq!(truncate_for_menu("Fix the bug\n\n"), "Fix the bug");
+        assert_eq!(
+            truncate_for_menu(
+                "\n\n<\\pasted_content id=\"545b\">\n  1317 を修正して\n<\\/pasted_content id=\"545b\">"
+            ),
+            "1317 を修正して",
+        );
+        assert_eq!(
+            truncate_for_menu(
+                "[from: Task Overview]\nTo do\nGo: #12 Add tests\n\nGo: #13 Fix flake"
+            ),
+            "Go: #12 Add tests …",
+        );
+        assert_eq!(
+            truncate_for_menu(&"a".repeat(150)),
+            format!("{} …", "a".repeat(100))
+        );
+        assert_eq!(prompt_label(" \n…\n"), "(no prompt)");
     }
 
     #[test]

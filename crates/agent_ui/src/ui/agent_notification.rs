@@ -37,7 +37,8 @@ impl AgentNotification {
     pub fn window_options(screen: Rc<dyn PlatformDisplay>, cx: &App) -> WindowOptions {
         let size = Size {
             width: px(450.),
-            height: px(72.),
+            // Two title lines and the caption row at the default 1.618 line height.
+            height: px(92.),
         };
 
         let notification_margin_width = px(16.);
@@ -138,12 +139,11 @@ impl Render for AgentNotification {
                             .max_w(px(300.))
                             .child(
                                 div()
-                                    .relative()
                                     .text_size(px(14.))
                                     .text_color(cx.theme().colors().text)
-                                    .truncate()
-                                    .child(self.title.clone())
-                                    .child(gradient_overflow()),
+                                    .line_clamp(2)
+                                    .text_ellipsis()
+                                    .child(self.title.clone()),
                             )
                             .child(
                                 h_flex()
@@ -158,7 +158,7 @@ impl Render for AgentNotification {
                                             let has_caption = self.caption.is_some();
                                             let project = div()
                                                 .truncate()
-                                                .when(has_caption, |this| this.max_w_16())
+                                                .when(has_caption, |this| this.max_w_32())
                                                 .child(project_name);
                                             let mut row = h_flex().gap_1p5().child(project);
                                             if has_caption {
