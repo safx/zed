@@ -1345,26 +1345,30 @@ fn arena_to_open_for_task(
         .or_else(|| live.first().map(|(index, _)| *index))
 }
 
-/// Terminals in one agent state across a task's open arenas. The menu a dot
-/// opens navigates by arena index, so the entries kept are those of the
-/// first arena that has the state; `count` still covers every arena.
+/// Terminals in one agent state across a task's open arenas, each with the
+/// index of the arena its menu entry navigates to.
 #[derive(Default)]
 struct TaskStateDot {
     count: usize,
-    first_arena: Option<usize>,
-    entries: Vec<BadgeEntryInfo>,
+    entries: Vec<(usize, BadgeEntryInfo)>,
 }
 
 impl TaskStateDot {
     fn add(&mut self, arena_index: usize, entries: Vec<BadgeEntryInfo>) {
-        if entries.is_empty() {
-            return;
-        }
         self.count += entries.len();
-        if self.first_arena.is_none() {
-            self.first_arena = Some(arena_index);
-            self.entries = entries;
-        }
+        self.entries
+            .extend(entries.into_iter().map(|info| (arena_index, info)));
+    }
+}
+
+/// The second line of a task dot's entry when the task spans arenas, which
+/// otherwise list the same command or prompt with nothing to tell them apart.
+fn secondary_with_arena_name(arena_name: &str, secondary: &str) -> String {
+    let secondary = truncate_for_menu(secondary);
+    if secondary.is_empty() {
+        arena_name.to_string()
+    } else {
+        format!("{arena_name} · {secondary}")
     }
 }
 
@@ -7316,10 +7320,24 @@ impl AgentiumApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let entries = terminal_infos
+            .into_iter()
+            .map(|info| (arena_index, info))
+            .collect();
+        self.deploy_badge_menu_across_arenas(entries, position, window, cx);
+    }
+
+    fn deploy_badge_menu_across_arenas(
+        &mut self,
+        entries: Vec<(usize, BadgeEntryInfo)>,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let this = cx.entity();
         self.context_menu.take();
         let context_menu = ContextMenu::build(window, cx, |mut menu, window, _cx| {
-            for info in terminal_infos {
+            for (arena_index, info) in entries {
                 let pane = info.pane.clone();
                 let item = info.item.clone();
                 let primary_label = prompt_label(&info.primary);
@@ -11591,9 +11609,22 @@ impl AgentiumApp {
         others: Option<String>,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let arena_index = dot.first_arena?;
-        let entries = dot.entries.clone();
-        let tooltip_entries = dot.entries.clone();
+        let first_arena = dot.entries.first().map(|(index, _)| *index)?;
+        let spans_arenas = dot.entries.iter().any(|(index, _)| *index != first_arena);
+        let entries: Vec<(usize, BadgeEntryInfo)> = dot
+            .entries
+            .iter()
+            .map(|(index, info)| {
+                let mut info = info.clone();
+                if spans_arenas && let Some(arena) = self.arenas.get(*index) {
+                    info.secondary =
+                        secondary_with_arena_name(&arena.read(cx).name, &info.secondary);
+                }
+                (*index, info)
+            })
+            .collect();
+        let tooltip_entries: Vec<BadgeEntryInfo> =
+            entries.iter().map(|(_, info)| info.clone()).collect();
         let hover = cx.theme().colors().element_hover;
         // The hit area is larger than the dot: an 8px target was too small
         // to click reliably.
@@ -11624,10 +11655,10 @@ impl AgentiumApp {
                 }))
                 .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                     cx.stop_propagation();
+                    // The arena changes only when an entry is picked: the
+                    // entries can live in any of the task's arenas.
                     this.select_task(task_id, window, cx);
-                    this.switch_arena(arena_index, window, cx);
-                    this.deploy_badge_menu(
-                        arena_index,
+                    this.deploy_badge_menu_across_arenas(
                         entries.clone(),
                         event.position(),
                         window,
@@ -14138,10 +14169,23 @@ mod tests {
     }
 
     #[test]
+    fn task_dot_entries_name_their_arena() {
+        use super::secondary_with_arena_name;
+        assert_eq!(
+            secondary_with_arena_name("zed", "PID 63827"),
+            "zed · PID 63827"
+        );
+        assert_eq!(secondary_with_arena_name("zed", ""), "zed");
+        assert_eq!(
+            secondary_with_arena_name("zed", "\n\n完了しました。続きです。"),
+            "zed · 完了しました。 …"
+        );
+    }
+
+    #[test]
     fn a_task_shows_only_the_state_that_most_needs_the_user() {
         let present = |count| TaskStateDot {
             count,
-            first_arena: Some(0),
             entries: Vec::new(),
         };
         let mut dots = TaskStatusDots::default();
