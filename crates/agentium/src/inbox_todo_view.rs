@@ -5,7 +5,7 @@ use anyhow::Context as _;
 use chrono::{DateTime, Utc};
 use editor::{Editor, EditorEvent};
 use gpui::{
-    AnyElement, App, AppContext as _, ClickEvent, Context, Entity, EntityId, EventEmitter, FocusHandle,
+    AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, Entity, EntityId, EventEmitter, FocusHandle,
     Focusable, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
     ParentElement, Pixels, Point,
     Refineable as _, Render, SharedString, StatefulInteractiveElement, StyleRefinement, Styled,
@@ -14,7 +14,7 @@ use gpui::{
 };
 use markdown::{Markdown, MarkdownElement, MarkdownStyle};
 use ui::{
-    ActiveTheme, Button, ButtonCommon as _, Clickable as _, Disableable as _, Icon, IconName,
+    ActiveTheme, Button, ButtonCommon as _, Clickable as _, Disableable as _, Disclosure, Icon, IconName,
     IconSize, LabelSize, Toggleable as _, h_flex, v_flex,
 };
 use util::ResultExt as _;
@@ -1400,6 +1400,8 @@ pub(crate) struct PendingSession {
     pub(crate) error: Option<String>,
 }
 
+const DETAIL_FOLD_LINES: f32 = 3.;
+
 /// Which text of an item a [`Markdown`] in [`InboxTodoView::texts`] holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum ItemText {
@@ -1416,6 +1418,10 @@ pub(crate) struct InboxTodoView {
     /// Shown items' titles and details, kept across renders because the
     /// user's text selection lives in the entity.
     texts: HashMap<(u64, ItemText), Entity<Markdown>>,
+    /// Details taller than [`DETAIL_FOLD_LINES`] lines at the last layout;
+    /// measured rather than counted, since wrapping depends on the column width.
+    overflowing_details: HashSet<u64>,
+    expanded_details: HashSet<u64>,
     note_editors: HashMap<u64, Entity<Editor>>,
     error: Option<String>,
     last_report: Option<SendReport>,
@@ -1442,6 +1448,8 @@ impl InboxTodoView {
             assignees: HashMap::new(),
             pending_sessions: HashMap::new(),
             texts: HashMap::new(),
+            overflowing_details: HashSet::new(),
+            expanded_details: HashSet::new(),
             note_editors: HashMap::new(),
             error: None,
             last_report: None,
@@ -1581,6 +1589,9 @@ impl InboxTodoView {
             }
         }
         self.texts.retain(|key, _| wanted.contains_key(key));
+        let shows_detail = |todo_id: &u64| wanted.contains_key(&(*todo_id, ItemText::Detail));
+        self.overflowing_details.retain(shows_detail);
+        self.expanded_details.retain(shows_detail);
         for (key, source) in wanted {
             match self.texts.get(&key) {
                 Some(markdown) => markdown.update(cx, |markdown, cx| markdown.reset(source, cx)),
@@ -1599,6 +1610,74 @@ impl InboxTodoView {
                 .min_w_0()
                 .debug_selector(|| format!("todo-text-{todo_id}-{part:?}"))
                 .child(MarkdownElement::new(markdown.clone(), style.clone()))
+                .into_any_element(),
+        )
+    }
+
+    /// A detail past [`DETAIL_FOLD_LINES`] lines starts folded to them, with a
+    /// chevron at its top right to unfold it.
+    fn render_detail(
+        &self,
+        todo_id: u64,
+        style: &MarkdownStyle,
+        fold_height: Pixels,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let text = self.render_text(todo_id, ItemText::Detail, style)?;
+        let overflows = self.overflowing_details.contains(&todo_id);
+        let expanded = self.expanded_details.contains(&todo_id);
+        Some(
+            h_flex()
+                .min_w_0()
+                .items_start()
+                .gap_1()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .debug_selector(|| format!("todo-detail-{todo_id}"))
+                        .when(!expanded, |text| text.max_h(fold_height).overflow_hidden())
+                        .on_children_prepainted(cx.processor(
+                            move |this, children: Vec<Bounds<Pixels>>, window, cx| {
+                                let overflows = children
+                                    .first()
+                                    .is_some_and(|text| text.size.height > fold_height + px(1.));
+                                let changed = if overflows {
+                                    this.overflowing_details.insert(todo_id)
+                                } else {
+                                    this.overflowing_details.remove(&todo_id)
+                                };
+                                if changed {
+                                    cx.defer_in(window, |_, _, cx| cx.notify());
+                                }
+                            },
+                        ))
+                        .child(text),
+                )
+                // The slot keeps its width without the chevron: showing the
+                // chevron must not rewrap the text and flip the measurement.
+                .child(
+                    div()
+                        .w_6()
+                        .flex_none()
+                        .debug_selector(|| format!("todo-detail-fold-{todo_id}"))
+                        .when(overflows, |slot| {
+                            slot.child(
+                                Disclosure::new(
+                                    SharedString::from(format!("todo-detail-fold-{todo_id}")),
+                                    expanded,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _: &ClickEvent, _, cx| {
+                                        if !this.expanded_details.remove(&todo_id) {
+                                            this.expanded_details.insert(todo_id);
+                                        }
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                        }),
+                )
                 .into_any_element(),
         )
     }
@@ -1902,9 +1981,16 @@ impl InboxTodoView {
                     })
                     .children(buttons),
             )
-            .children(self.render_text(todo_id, ItemText::Detail, &styles.open_detail))
+            .children(self.render_detail(
+                todo_id,
+                &styles.open_detail,
+                styles.detail_fold_height,
+                cx,
+            ))
             .when_some(
-                item.request.as_ref().and_then(|request| request.note.clone()),
+                item.request
+                    .as_ref()
+                    .and_then(|request| request.note.clone()),
                 |d, note| {
                     d.child(
                         div()
@@ -2007,7 +2093,12 @@ impl InboxTodoView {
                                 .rounded_md()
                                 .child(ui::Label::new(state))
                                 .children(self.render_text(item.id, ItemText::Title, &styles.done_title))
-                                .children(self.render_text(item.id, ItemText::Detail, &styles.done_detail))
+                                .children(self.render_detail(
+                                    item.id,
+                                    &styles.done_detail,
+                                    styles.detail_fold_height,
+                                    cx,
+                                ))
                                 .when_some(
                                     item.request.as_ref().and_then(|request| request.note.clone()),
                                     |row, condition| {
@@ -2102,6 +2193,7 @@ struct TextStyles {
     open_detail: MarkdownStyle,
     done_title: MarkdownStyle,
     done_detail: MarkdownStyle,
+    detail_fold_height: Pixels,
 }
 
 impl TextStyles {
@@ -2133,20 +2225,26 @@ impl TextStyles {
             font_size: Some(rems(0.875).into()),
             ..Default::default()
         };
+        let open_detail = style(TextStyleRefinement {
+            color: Some(colors.text_muted),
+            ..small()
+        });
+        let detail_fold_height = open_detail
+            .base_text_style
+            .line_height_in_pixels(window.rem_size())
+            * DETAIL_FOLD_LINES;
         Self {
             open_title: style(TextStyleRefinement {
                 font_weight: Some(FontWeight::SEMIBOLD),
                 ..Default::default()
             }),
-            open_detail: style(TextStyleRefinement {
-                color: Some(colors.text_muted),
-                ..small()
-            }),
+            open_detail,
             done_title: style(TextStyleRefinement {
                 font_weight: Some(FontWeight::SEMIBOLD),
                 ..small()
             }),
             done_detail: style(small()),
+            detail_fold_height,
         }
     }
 }
@@ -2327,7 +2425,7 @@ mod tests {
         TodoDraft, TodoItem, TodoOutcome, TodoScope, TodoState, acp_restore_outcome,
         advance_pending_restores, find_item_location, parse_todo_file, prune_done,
         record_restore_launch, send_button_label, todo_request_message, todo_restore_plan,
-        check_sort, todo_display_key, ItemStatus, item_status, STALE_AFTER,
+        check_sort, todo_display_key, ItemStatus, item_status, STALE_AFTER, TextStyles,
     };
     use crate::InboxAsker;
     use crate::arena::Arena;
@@ -3404,6 +3502,70 @@ mod tests {
         });
         cx.simulate_keystrokes("cmd-enter");
         assert_eq!(sent.get(), 1);
+    }
+
+    #[gpui::test]
+    async fn details_past_three_lines_fold_behind_a_chevron(cx: &mut TestAppContext) {
+        init(cx);
+        let task = Uuid::new_v4();
+        let todos = cx.new(|_| InboxTodos::new(None));
+        let mut next_id = 1;
+        todos.update(cx, |todos, cx| {
+            let long = TodoDraft {
+                detail: Some(
+                    (1..=10)
+                        .map(|n| format!("Line {n}"))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                ),
+                ..draft(InboxTodoKind::Proposal, "Long", Some(task))
+            };
+            todos.add(long, &mut next_id, cx).unwrap();
+            let short = TodoDraft {
+                detail: Some("One line".to_string()),
+                ..draft(InboxTodoKind::Proposal, "Short", Some(task))
+            };
+            todos.add(short, &mut next_id, cx).unwrap();
+        });
+        let scope = TodoScope {
+            task_id: Some(task),
+            arena_paths: vec![],
+            arena_names: vec![],
+        };
+        let (view, cx) =
+            cx.add_window_view(|window, cx| InboxTodoView::new(todos.clone(), scope, window, cx));
+        cx.run_until_parked();
+        let fold_height = cx.update(|window, cx| TextStyles::new(window, cx).detail_fold_height);
+
+        let long_text = cx
+            .debug_bounds("todo-text-1-Detail")
+            .expect("long detail text");
+        let folded = cx.debug_bounds("todo-detail-1").expect("long detail");
+        assert!(long_text.size.height > fold_height * 2.);
+        assert!(
+            folded.size.height <= fold_height + gpui::px(1.),
+            "{folded:?} is cut to three lines of {fold_height:?}"
+        );
+        let short = cx.debug_bounds("todo-detail-2").expect("short detail");
+        assert!(short.size.height < fold_height);
+        view.read_with(cx, |view, _| {
+            assert!(view.overflowing_details.contains(&1));
+            assert!(
+                !view.overflowing_details.contains(&2),
+                "a short detail gets no chevron"
+            );
+        });
+
+        let chevron = cx.debug_bounds("todo-detail-fold-1").expect("chevron slot");
+        cx.simulate_click(chevron.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        let unfolded = cx.debug_bounds("todo-detail-1").expect("long detail");
+        assert_eq!(unfolded.size.height, long_text.size.height);
+        let chevron_after = cx.debug_bounds("todo-detail-fold-1").expect("chevron slot");
+        assert_eq!(
+            chevron_after.origin, chevron.origin,
+            "the chevron stays put"
+        );
     }
 
     #[gpui::test]
