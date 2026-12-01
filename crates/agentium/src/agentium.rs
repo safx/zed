@@ -2,6 +2,7 @@ mod arena;
 mod codex_acp_persistence;
 mod codex_acp_resume;
 pub mod codex_acp_view;
+pub mod backlog;
 pub mod board;
 pub mod file_browser_view;
 mod git_status_view;
@@ -1537,13 +1538,15 @@ pub struct AgentiumApp {
     pr_ref_cache: HashMap<String, PrInfo>,
     _pr_ref_cache_write_task: Option<Task<()>>,
     github_viewer: Option<String>,
-    // Space host -> id of the user `bee` is authenticated as there.
+    // Space host -> id of the user the Backlog API key belongs to there.
     backlog_viewer_ids: HashMap<String, u64>,
     board: board::Board,
     _board_write_task: Option<Task<()>>,
-    bee_available: bool,
-    // Backlog issue key -> numeric issue id, needed by `bee pr list --issue`.
-    // Ids are immutable, so entries are never invalidated.
+    // Set from the Keychain item `agentium backlog login` writes; `None`
+    // leaves Backlog issues and PRs unfetched.
+    backlog: Option<backlog::BacklogClient>,
+    // Backlog issue key -> numeric issue id, needed to list PRs by issue.
+    // Ids are immutable, so entries are only dropped when the API key changes.
     backlog_issue_ids: HashMap<String, u64>,
     // Keys that Backlog reported as nonexistent (deleted issues, false-positive
     // branch segments like FIX-123); skipped on later polls to avoid re-resolving
@@ -1668,7 +1671,7 @@ impl AgentiumApp {
                     this.pr_info.remove(&entity_id);
                     this.ci_status.retain(|(id, _), _| *id != entity_id);
                     this.ci_fetch_generations.forget_arena(entity_id);
-                    if this.gh_available || this.bee_available {
+                    if this.gh_available || this.backlog.is_some() {
                         this.fetch_pr_for_arena(entity_id, cx);
                     }
                 }
@@ -1704,7 +1707,7 @@ impl AgentiumApp {
         let window_activation_subscription =
             cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
-                    if (this.gh_available || this.bee_available)
+                    if (this.gh_available || this.backlog.is_some())
                         && this._pr_poll_task.is_none()
                         && !this.pr_polling_timed_out
                     {
@@ -1731,24 +1734,26 @@ impl AgentiumApp {
                 cx.notify();
             });
 
+        let backlog_credentials = cx.read_credentials(backlog::CREDENTIALS_URL);
         cx.spawn(async move |this, cx| {
             // Wait for the login shell environment before probing: a Finder
             // launch starts with a minimal PATH, and probing too early would
-            // permanently disable gh/bee integration for the session.
+            // permanently disable gh integration for the session.
             env_loaded.await.ok();
-            let (gh_available, bee_available) = cx
+            let gh_available = cx
                 .background_executor()
-                .spawn(async {
-                    futures::join!(
-                        version_check_succeeds("gh"),
-                        version_check_succeeds("bee")
-                    )
-                })
+                .spawn(version_check_succeeds("gh"))
                 .await;
+            let backlog_credentials = backlog_credentials
+                .await
+                .log_err()
+                .flatten()
+                .and_then(|item| backlog::BacklogCredentials::from_keychain_item(item).log_err());
             this.update(cx, |this, cx| {
                 this.gh_available = gh_available;
-                this.bee_available = bee_available;
-                if gh_available || bee_available {
+                this.backlog = backlog_credentials
+                    .map(|credentials| backlog::BacklogClient::new(cx.http_client(), credentials));
+                if gh_available || this.backlog.is_some() {
                     this.start_pr_polling(cx);
                     this.fetch_issue_metadata(true, cx);
                 }
@@ -2011,7 +2016,7 @@ impl AgentiumApp {
             backlog_viewer_ids: HashMap::new(),
             board,
             _board_write_task: None,
-            bee_available: false,
+            backlog: None,
             backlog_issue_ids: HashMap::new(),
             failed_backlog_issue_keys: HashSet::new(),
             _issue_fetch_task: None,
@@ -2156,7 +2161,7 @@ impl AgentiumApp {
         arena_entity.update(cx, |arena, cx| {
             arena.activate_context(cx);
         });
-        if self.gh_available || self.bee_available {
+        if self.gh_available || self.backlog.is_some() {
             self.fetch_pr_for_arena(arena_entity.entity_id(), cx);
         }
         self.rebuild_board_cache(cx);
@@ -2324,7 +2329,7 @@ impl AgentiumApp {
             self.arenas[index].update(cx, |arena, cx| {
                 arena.activate_context(cx);
             });
-            if self.gh_available || self.bee_available {
+            if self.gh_available || self.backlog.is_some() {
                 let entity_id = self.arenas[index].entity_id();
                 let pr_stale = self
                     .pr_last_checked
@@ -2519,10 +2524,10 @@ impl AgentiumApp {
             .iter()
             .filter_map(|task_id| self.board.tasks.iter().find(|task| task.id == *task_id))
             .collect();
-        let (task_issue_keys, task_pr_refs) = task_fetch_inputs(&tasks, self.bee_available);
+        let (task_issue_keys, task_pr_refs) = task_fetch_inputs(&tasks, self.backlog.is_some());
         PrFetchContext {
             gh_available: self.gh_available,
-            bee_available: self.bee_available,
+            backlog: self.backlog.clone(),
             task_issue_keys,
             task_pr_refs,
             known_issue_ids: self.backlog_issue_ids.clone(),
@@ -3406,7 +3411,7 @@ impl AgentiumApp {
         self.sync_session_derived_state();
         self.notify_all_panes(cx);
 
-        if self.gh_available || self.bee_available {
+        if self.gh_available || self.backlog.is_some() {
             if let Some(entity_id) = self.find_arena_entity_id_for_pids(&pids, cx) {
                 self.fetch_pr_for_arena(entity_id, cx);
             }
@@ -5858,7 +5863,7 @@ impl AgentiumApp {
 
     /// The task selected by `selector` (or, if `None`, the task containing
     /// `cwd`): its issues and worktree PR state. With `update`, re-fetches PR
-    /// and issue metadata via `gh`/`bee`, applying the result through the same
+    /// and issue metadata via `gh` and the Backlog API, applying the result through the same
     /// path as PR polling before replying, instead of just reading the cache.
     pub fn task_info(
         &mut self,
@@ -5878,7 +5883,7 @@ impl AgentiumApp {
         self.update_task_info(task_id, cx)
     }
 
-    /// Re-fetches the task's PR and issue metadata via `gh`/`bee` and applies
+    /// Re-fetches the task's PR and issue metadata via `gh` and the Backlog API and applies
     /// it through the same path as PR polling; `task info --update` and the
     /// overview's refresh button.
     pub(crate) fn update_task_info(
@@ -5890,14 +5895,15 @@ impl AgentiumApp {
             return Task::ready(Err(anyhow::anyhow!("resolved task id not found in board")));
         };
         let gh_available = self.gh_available;
-        let bee_available = self.bee_available;
+        let backlog = self.backlog.clone();
+        let backlog_available = backlog.is_some();
 
         let mut issue_refs: Vec<board::IssueRef> = Vec::new();
         let mut warnings: Vec<String> = Vec::new();
         for issue in &task.issues {
             let (provider_available, provider) = match &issue.reference {
                 board::IssueRef::GitHub { .. } => (gh_available, "gh"),
-                board::IssueRef::Backlog { .. } => (bee_available, "bee"),
+                board::IssueRef::Backlog { .. } => (backlog_available, "Backlog API key"),
             };
             if provider_available {
                 issue_refs.push(issue.reference.clone());
@@ -5909,10 +5915,13 @@ impl AgentiumApp {
             }
         }
 
-        if !gh_available && !bee_available {
+        if !gh_available && !backlog_available {
             return match self.build_task_info_reply(task_id) {
                 Ok(mut reply) => {
-                    warnings.push("gh/bee not available; showing cached values".to_string());
+                    warnings.push(
+                        "gh and the Backlog API key not available; showing cached values"
+                            .to_string(),
+                    );
                     reply.warnings.extend(warnings);
                     Task::ready(Ok(reply))
                 }
@@ -5991,7 +6000,8 @@ impl AgentiumApp {
                         }));
                     let issue_fetch =
                         futures::future::join_all(issue_refs.into_iter().map(|reference| async {
-                            let metadata = fetch_issue_metadata_for(&reference).await;
+                            let metadata =
+                                fetch_issue_metadata_for(&reference, backlog.as_ref()).await;
                             (reference, metadata)
                         }));
                     futures::join!(pr_fetch, issue_fetch)
@@ -6906,7 +6916,7 @@ impl AgentiumApp {
         cx.notify();
     }
 
-    /// Fetch title/state/url for board issues via `gh` / `bee`. With
+    /// Fetch title/state/url for board issues via `gh` / the Backlog API. With
     /// `refresh_all`, already-cached entries are refreshed too (used at
     /// startup so cached states don't go stale forever); otherwise only
     /// unfetched issues are looked up.
@@ -6916,7 +6926,7 @@ impl AgentiumApp {
             for issue in &task.issues {
                 let provider_available = match issue.reference {
                     board::IssueRef::GitHub { .. } => self.gh_available,
-                    board::IssueRef::Backlog { .. } => self.bee_available,
+                    board::IssueRef::Backlog { .. } => self.backlog.is_some(),
                 };
                 if !provider_available {
                     continue;
@@ -6933,12 +6943,13 @@ impl AgentiumApp {
             return;
         }
 
+        let backlog = self.backlog.clone();
         self._issue_fetch_task = Some(cx.spawn(async move |this, cx| {
             let results = cx
                 .background_executor()
                 .spawn(async move {
                     futures::future::join_all(pending.into_iter().map(|reference| async {
-                        let metadata = fetch_issue_metadata_for(&reference).await;
+                        let metadata = fetch_issue_metadata_for(&reference, backlog.as_ref()).await;
                         (reference, metadata)
                     }))
                     .await
@@ -6951,6 +6962,90 @@ impl AgentiumApp {
             })
             .ok();
         }));
+    }
+
+    /// `agentium backlog login`: checks `api_key` against the space, keeps it
+    /// in the Keychain and fetches Backlog issues and PRs with it from then on.
+    /// Returns the name of the user the key belongs to.
+    pub fn backlog_login(
+        &mut self,
+        space: &str,
+        api_key: String,
+        cx: &mut Context<Self>,
+    ) -> Task<anyhow::Result<String>> {
+        let space_host = match backlog::normalize_space_host(space) {
+            Ok(space_host) => space_host,
+            Err(error) => return Task::ready(Err(error)),
+        };
+        let client = backlog::BacklogClient::new(
+            cx.http_client(),
+            backlog::BacklogCredentials {
+                space_host,
+                api_key,
+            },
+        );
+        cx.spawn(async move |this, cx| {
+            let user = client
+                .own_user()
+                .await
+                .with_context(|| format!("cannot sign in to {}", client.space_host()))?;
+            let write = this.update(cx, |_, cx| {
+                let credentials = client.credentials();
+                cx.write_credentials(
+                    backlog::CREDENTIALS_URL,
+                    &credentials.space_host,
+                    credentials.api_key.as_bytes(),
+                )
+            })?;
+            write.await?;
+            let user_name = user.name.unwrap_or_else(|| user.id.to_string());
+            this.update(cx, |this, cx| {
+                this.set_backlog(Some(client), Some(user.id), cx)
+            })?;
+            Ok(user_name)
+        })
+    }
+
+    /// `agentium backlog logout`: removes the API key from the Keychain and
+    /// stops fetching Backlog issues and PRs.
+    pub fn backlog_logout(&mut self, cx: &mut Context<Self>) -> Task<anyhow::Result<()>> {
+        let read = cx.read_credentials(backlog::CREDENTIALS_URL);
+        cx.spawn(async move |this, cx| {
+            // Deleting an absent item fails, and logging out twice is not an error.
+            if read.await?.is_some() {
+                this.update(cx, |_, cx| cx.delete_credentials(backlog::CREDENTIALS_URL))?
+                    .await?;
+            }
+            this.update(cx, |this, cx| this.set_backlog(None, None, cx))?;
+            Ok(())
+        })
+    }
+
+    fn set_backlog(
+        &mut self,
+        client: Option<backlog::BacklogClient>,
+        viewer_id: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        // Looked up with the previous key, which may belong to another user or
+        // another space where the same issue keys name other issues.
+        self.backlog_issue_ids.clear();
+        self.failed_backlog_issue_keys.clear();
+        self.backlog_viewer_ids.clear();
+        if let (Some(client), Some(viewer_id)) = (&client, viewer_id) {
+            self.backlog_viewer_ids
+                .insert(client.space_host().to_string(), viewer_id);
+        }
+        self.backlog = client;
+        if self.backlog.is_some() {
+            if self._pr_poll_task.is_none() && !self.pr_polling_timed_out {
+                self.start_pr_polling(cx);
+            } else if let Some(entity_id) = self.active_arena().map(|arena| arena.entity_id()) {
+                self.fetch_pr_for_arena(entity_id, cx);
+            }
+            self.fetch_issue_metadata(true, cx);
+        }
+        cx.notify();
     }
 
     /// Registers resolved Backlog ids and merges title/state/url into every
@@ -8266,12 +8361,12 @@ fn tasks_sharing_arena(
 /// of first occurrence is preserved, matching `contains`-guarded pushes.
 fn task_fetch_inputs(
     tasks: &[&board::BoardTask],
-    bee_available: bool,
+    backlog_available: bool,
 ) -> (Vec<String>, Vec<board::PrRef>) {
     let mut task_issue_keys: Vec<String> = Vec::new();
     let mut task_pr_refs: Vec<board::PrRef> = Vec::new();
     for task in tasks {
-        if bee_available {
+        if backlog_available {
             for issue in &task.issues {
                 if let board::IssueRef::Backlog { issue_key } = &issue.reference {
                     if !task_issue_keys.contains(issue_key) {
@@ -8293,7 +8388,7 @@ fn task_fetch_inputs(
 /// never touches app state.
 pub struct PrFetchContext {
     pub gh_available: bool,
-    pub bee_available: bool,
+    pub backlog: Option<backlog::BacklogClient>,
     // Backlog issue keys registered on tasks containing this arena.
     pub task_issue_keys: Vec<String>,
     // PRs manually linked (`agentium task add-pr`) on tasks containing this
@@ -8570,15 +8665,15 @@ pub async fn fetch_pr_list(
 
     let remote_url = git_remote_url(working_dir).await;
     let backlog_remote = remote_url.as_deref().and_then(parse_backlog_remote);
-    let provider_available = if backlog_remote.is_some() {
-        context.bee_available
-    } else {
-        context.gh_available
+    let provider_failure = match &backlog_remote {
+        Some(remote) => backlog_client_for(context.backlog.as_ref(), &remote.web_host)
+            .err()
+            .map(|error| format!("{error:#}")),
+        None => (!context.gh_available).then(|| "gh not available".to_string()),
     };
-    if !provider_available {
-        let provider = if backlog_remote.is_some() { "bee" } else { "gh" };
+    if let Some(failure) = provider_failure {
         return Ok(PrFetchOutcome {
-            failures: vec![format!("{provider} not available")],
+            failures: vec![failure],
             ..PrFetchOutcome::default()
         });
     }
@@ -8600,8 +8695,10 @@ pub async fn fetch_pr_list(
             }
         }
     }
+    let backlog = context.backlog.clone();
+    let backlog = backlog.as_ref();
     let manual_fetch = futures::future::join_all(manual_refs.iter().map(|reference| async move {
-        match fetch_pr_by_ref(reference).await {
+        match fetch_pr_by_ref(reference, backlog).await {
             Ok(pr) => Ok(pr),
             // Isolated per PR: an error here must not become an `Err` for the
             // whole fetch, which would wipe the arena's discovered PRs.
@@ -8689,23 +8786,20 @@ async fn github_viewer_login() -> Option<String> {
     (!login.is_empty()).then_some(login)
 }
 
-/// The id of the user `bee` is authenticated as in the space at `web_host`.
-/// `None` records nothing, and the next fetch asks again.
-async fn backlog_viewer_id(web_host: &str) -> Option<u64> {
-    let output = smol::process::Command::new("bee")
-        .args(&["user", "me", "-s", web_host, "--json", "id"])
-        .output()
-        .await
-        .log_err()?;
-    if !output.status.success() {
-        log::warn!(
-            "bee user me failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        return None;
-    }
-    let json: serde_json::Value = serde_json::from_slice(&output.stdout).log_err()?;
-    json["id"].as_u64()
+/// The client for the space at `web_host`. Agentium keeps a single API key, so
+/// the repositories and PRs of any other space are left unfetched.
+fn backlog_client_for<'a>(
+    backlog: Option<&'a backlog::BacklogClient>,
+    web_host: &str,
+) -> anyhow::Result<&'a backlog::BacklogClient> {
+    let client = backlog
+        .ok_or_else(|| anyhow::anyhow!("Backlog API key not set; run `agentium backlog login`"))?;
+    anyhow::ensure!(
+        client.space_host() == web_host,
+        "the Backlog API key is for {}, not {web_host}",
+        client.space_host()
+    );
+    Ok(client)
 }
 
 async fn fetch_github_pr_list(
@@ -8827,64 +8921,7 @@ async fn github_branch_prs(
     Ok((gh_prs, failures))
 }
 
-enum BacklogIssueIdError {
-    NoSuchIssue(String),
-    Other(anyhow::Error),
-}
-
-async fn resolve_backlog_issue_id(
-    issue_key: &str,
-    space_host: &str,
-) -> Result<u64, BacklogIssueIdError> {
-    // `-s` pins the space to the remote's host; bee's default space could
-    // otherwise resolve a same-named key from a different space.
-    let output = smol::process::Command::new("bee")
-        .args(&["issue", "view", issue_key, "--json", "id", "-s", space_host])
-        .output()
-        .await
-        .map_err(|error| BacklogIssueIdError::Other(error.into()))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        // Nonexistent issues fail with `{"errors":[{"message":"No such issue. ..."}]}`
-        // on stderr; only those go to the negative cache so that transient
-        // failures (network, auth) retry on the next poll.
-        if stderr.contains("No such issue") || stderr.contains("No such project") {
-            return Err(BacklogIssueIdError::NoSuchIssue(stderr));
-        }
-        return Err(BacklogIssueIdError::Other(anyhow::anyhow!(
-            "bee issue view failed: {stderr}"
-        )));
-    }
-    let json: serde_json::Value = serde_json::from_slice(&output.stdout)
-        .map_err(|error| BacklogIssueIdError::Other(error.into()))?;
-    json["id"]
-        .as_u64()
-        .ok_or_else(|| BacklogIssueIdError::Other(anyhow::anyhow!("bee issue view returned no id")))
-}
-
-#[derive(serde::Deserialize)]
-struct BeePrStatus {
-    name: String,
-}
-#[derive(serde::Deserialize)]
-struct BeePr {
-    number: u32,
-    summary: String,
-    base: String,
-    branch: String,
-    status: BeePrStatus,
-    #[serde(rename = "createdUser", default)]
-    created_user: Option<BeeUser>,
-}
-
-#[derive(serde::Deserialize)]
-struct BeeUser {
-    id: u64,
-}
-
-const BEE_PR_JSON_FIELDS: &str = "number,summary,base,branch,status,createdUser";
-
-fn pr_info_from_bee(pr: BeePr, remote: &BacklogRemote) -> PrInfo {
+fn pr_info_from_backlog(pr: backlog::BacklogPullRequest, remote: &BacklogRemote) -> PrInfo {
     let status = match pr.status.name.as_str() {
         "Merged" => PrStatus::Merged,
         "Closed" => PrStatus::Closed,
@@ -8923,6 +8960,7 @@ async fn fetch_backlog_pr_list(
     let Some(branch) = branch else {
         return Ok(PrFetchOutcome::default());
     };
+    let client = backlog_client_for(context.backlog.as_ref(), &remote.web_host)?;
 
     let mut issue_keys = backlog_issue_keys_in_branch(&branch);
     for key in &context.task_issue_keys {
@@ -8941,24 +8979,22 @@ async fn fetch_backlog_pr_list(
         }
     }
 
-    let resolutions = futures::future::join_all(
-        unknown_keys
-            .iter()
-            .map(|key| resolve_backlog_issue_id(key, &remote.web_host)),
-    )
-    .await;
+    let resolutions =
+        futures::future::join_all(unknown_keys.iter().map(|key| client.issue(key))).await;
     let mut outcome = PrFetchOutcome::default();
     for (key, resolution) in unknown_keys.into_iter().zip(resolutions) {
         match resolution {
-            Ok(id) => {
-                issue_ids.push(id);
-                outcome.resolved_backlog_ids.push((key, id));
+            Ok(issue) => {
+                issue_ids.push(issue.id);
+                outcome.resolved_backlog_ids.push((key, issue.id));
             }
-            Err(BacklogIssueIdError::NoSuchIssue(message)) => {
+            // Only these go to the negative cache, so that transient failures
+            // (network, auth) retry on the next poll.
+            Err(backlog::IssueLookupError::NoSuchIssue(message)) => {
                 log::warn!("backlog issue {key} does not exist, skipping: {message}");
                 outcome.failed_backlog_keys.push(key);
             }
-            Err(BacklogIssueIdError::Other(error)) => {
+            Err(backlog::IssueLookupError::Other(error)) => {
                 let message = format!("failed to resolve backlog issue id for {key}: {error:#}");
                 log::warn!("{message}");
                 outcome.failures.push(message);
@@ -8970,68 +9006,45 @@ async fn fetch_backlog_pr_list(
         return Ok(outcome);
     }
 
-    // `bee pr list` returns PRs oldest-first and Backlog caps a page at 100
-    // entries, so an unfiltered listing would miss recent PRs in large repos.
-    // Filtering by issue id server-side keeps the result set complete; only an
-    // issue with more than 100 linked PRs could lose its newest ones.
-    let mut args: Vec<String> = vec![
-        "pr".into(),
-        "list".into(),
-        "-p".into(),
-        remote.project.clone(),
-        "-R".into(),
-        remote.repo.clone(),
-        "-s".into(),
-        remote.web_host.clone(),
-        "--json".into(),
-        BEE_PR_JSON_FIELDS.into(),
-        "-L".into(),
-        "100".into(),
-    ];
-    for id in &issue_ids {
-        args.push("--issue".into());
-        args.push(id.to_string());
-    }
-
+    // Listed by issue rather than all at once: Backlog lists PRs oldest-first
+    // and caps a page at 100, so an unfiltered listing would miss recent PRs
+    // in large repos.
     let known_viewer = context.backlog_viewer_ids.get(&remote.web_host).copied();
     let viewer_lookup = async {
         match known_viewer {
             Some(_) => None,
-            None => backlog_viewer_id(&remote.web_host).await,
+            // `None` records nothing, and the next fetch asks again.
+            None => client.own_user().await.log_err().map(|user| user.id),
         }
     };
-    let (output, looked_up_viewer) = futures::join!(
-        smol::process::Command::new("bee").args(&args).output(),
+    let (listing, looked_up_viewer) = futures::join!(
+        client.pull_requests_for_issues(&remote.project, &remote.repo, &issue_ids),
         viewer_lookup
     );
-    let output = output?;
     let viewer = known_viewer.or(looked_up_viewer);
     outcome.backlog_viewer = looked_up_viewer.map(|id| (remote.web_host.clone(), id));
-    if !output.status.success() {
-        let message = format!(
-            "bee pr list failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        log::warn!("{message}");
-        outcome.failures.push(message);
-        return Ok(outcome);
-    }
+    let backlog_prs = match listing {
+        Ok(prs) => prs,
+        Err(error) => {
+            let message = format!("failed to list Backlog PRs: {error:#}");
+            log::warn!("{message}");
+            outcome.failures.push(message);
+            return Ok(outcome);
+        }
+    };
 
-    let bee_prs: Vec<BeePr> = serde_json::from_slice(&output.stdout)?;
-    let branch_prs: Vec<BeePr> = bee_prs
+    let branch_prs: Vec<backlog::BacklogPullRequest> = backlog_prs
         .into_iter()
         .filter(|pr| pr.branch == branch)
         .collect();
     outcome.own_branch_prs = branch_prs
         .iter()
-        .filter(|pr| {
-            viewer.is_some() && pr.created_user.as_ref().map(|user| user.id) == viewer
-        })
+        .filter(|pr| viewer.is_some() && pr.created_user.as_ref().map(|user| user.id) == viewer)
         .map(|pr| pr.number)
         .collect();
     outcome.prs = branch_prs
         .into_iter()
-        .map(|pr| pr_info_from_bee(pr, &remote))
+        .map(|pr| pr_info_from_backlog(pr, &remote))
         .collect();
     outcome.prs.sort_by_key(|pr| pr.number);
     Ok(outcome)
@@ -9188,9 +9201,12 @@ pub async fn fetch_ci_status(
 ///
 /// Unlike `fetch_pr_list`, subprocess failures are propagated with `bail!`
 /// rather than logged and swallowed: this is also called from the CLI, where
-/// `log::warn!` output is otherwise invisible, so an expired `gh`/`bee` login
-/// must not silently look like "no PR found".
-pub async fn fetch_pr_by_ref(reference: &board::PrRef) -> anyhow::Result<PrInfo> {
+/// `log::warn!` output is otherwise invisible, so an expired `gh` login or
+/// Backlog API key must not silently look like "no PR found".
+pub async fn fetch_pr_by_ref(
+    reference: &board::PrRef,
+    backlog: Option<&backlog::BacklogClient>,
+) -> anyhow::Result<PrInfo> {
     match reference {
         board::PrRef::GitHub { repo, number } => {
             let output = smol::process::Command::new("gh")
@@ -9230,29 +9246,9 @@ pub async fn fetch_pr_by_ref(reference: &board::PrRef) -> anyhow::Result<PrInfo>
             repo,
             number,
         } => {
-            let output = smol::process::Command::new("bee")
-                .args(&[
-                    "pr",
-                    "view",
-                    &number.to_string(),
-                    "-p",
-                    project,
-                    "-R",
-                    repo,
-                    "-s",
-                    web_host,
-                    "--json",
-                    BEE_PR_JSON_FIELDS,
-                ])
-                .output()
+            let pr = backlog_client_for(backlog, web_host)?
+                .pull_request(project, repo, *number)
                 .await?;
-            if !output.status.success() {
-                anyhow::bail!(
-                    "bee pr view failed: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-            }
-            let pr: BeePr = serde_json::from_slice(&output.stdout)?;
             let remote = BacklogRemote {
                 web_host: web_host.clone(),
                 project: project.clone(),
@@ -9260,7 +9256,7 @@ pub async fn fetch_pr_by_ref(reference: &board::PrRef) -> anyhow::Result<PrInfo>
             };
             Ok(PrInfo {
                 reference: Some(reference.clone()),
-                ..pr_info_from_bee(pr, &remote)
+                ..pr_info_from_backlog(pr, &remote)
             })
         }
     }
@@ -9279,14 +9275,22 @@ pub struct IssueMetadata {
     pub title: Option<String>,
     pub state: Option<String>,
     pub url: Option<String>,
-    // Numeric Backlog issue id, needed by `bee pr list --issue`. None for GitHub.
+    // Numeric Backlog issue id, needed to list PRs by issue. None for GitHub.
     pub backlog_id: Option<u64>,
 }
 
-pub async fn fetch_issue_metadata_for(reference: &board::IssueRef) -> anyhow::Result<IssueMetadata> {
+pub async fn fetch_issue_metadata_for(
+    reference: &board::IssueRef,
+    backlog: Option<&backlog::BacklogClient>,
+) -> anyhow::Result<IssueMetadata> {
     match reference {
         board::IssueRef::GitHub { repo, number } => fetch_github_issue(repo, *number).await,
-        board::IssueRef::Backlog { issue_key } => fetch_backlog_issue(issue_key).await,
+        board::IssueRef::Backlog { issue_key } => {
+            let client = backlog.ok_or_else(|| {
+                anyhow::anyhow!("Backlog API key not set; run `agentium backlog login`")
+            })?;
+            fetch_backlog_issue(client, issue_key).await
+        }
     }
 }
 
@@ -9325,42 +9329,21 @@ async fn fetch_github_issue(repo: &str, number: u64) -> anyhow::Result<IssueMeta
     })
 }
 
-async fn fetch_backlog_issue(issue_key: &str) -> anyhow::Result<IssueMetadata> {
-    let output = smol::process::Command::new("bee")
-        .args(&["issue", "view", issue_key, "--json"])
-        .output()
-        .await?;
-    if !output.status.success() {
-        anyhow::bail!(
-            "bee issue view failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-    // bee's --json field names are undocumented; extract defensively.
-    let json: serde_json::Value = serde_json::from_slice(&output.stdout)?;
-    let title = json["summary"].as_str().map(String::from);
-    let state = json["status"]["name"].as_str().map(String::from);
-    let backlog_id = json["id"].as_u64();
-
-    // `-n` prints the issue URL instead of opening a browser.
-    let url_output = smol::process::Command::new("bee")
-        .args(&["issue", "view", issue_key, "-n"])
-        .output()
-        .await?;
-    let url = if url_output.status.success() {
-        let url = String::from_utf8_lossy(&url_output.stdout)
-            .trim()
-            .to_string();
-        url.starts_with("http").then_some(url)
-    } else {
-        None
-    };
-
+/// The issue is looked up in the API key's space: a board issue records only
+/// its key, not the space it belongs to.
+async fn fetch_backlog_issue(
+    client: &backlog::BacklogClient,
+    issue_key: &str,
+) -> anyhow::Result<IssueMetadata> {
+    let issue = client.issue(issue_key).await.map_err(|error| match error {
+        backlog::IssueLookupError::NoSuchIssue(message) => anyhow::anyhow!(message),
+        backlog::IssueLookupError::Other(error) => error,
+    })?;
     Ok(IssueMetadata {
-        title,
-        state,
-        url,
-        backlog_id,
+        title: issue.summary,
+        state: issue.status.map(|status| status.name),
+        url: Some(client.issue_url(issue_key)),
+        backlog_id: Some(issue.id),
     })
 }
 
@@ -12162,7 +12145,7 @@ impl AgentiumApp {
 
     /// Render one manually-linked task PR (`agentium task add-pr`). Mirrors
     /// `render_issue_row`'s layout. Falls back to a provisional `PrInfo`
-    /// built from the cached `PrLink` (title/status only) when `gh`/`bee`
+    /// built from the cached `PrLink` (title/status only) when `gh`/Backlog
     /// haven't resolved it yet, and suppresses the tooltip in that case so it
     /// doesn't show a fabricated "Draft" state.
     fn render_closed_worktree_row(
@@ -14091,7 +14074,7 @@ mod tests {
     }
 
     #[test]
-    fn task_fetch_inputs_omits_backlog_keys_when_bee_unavailable() {
+    fn task_fetch_inputs_omits_backlog_keys_without_a_backlog_api_key() {
         let task = task_with("t", vec![backlog_issue("PROJ-1")], Vec::new());
         let (keys, _prs) = task_fetch_inputs(&[&task], false);
         assert!(keys.is_empty());
