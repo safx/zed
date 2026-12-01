@@ -80,6 +80,11 @@ enum Command {
         #[command(subcommand)]
         action: TodoAction,
     },
+    /// The Backlog API key used to fetch Backlog issues and PRs
+    Backlog {
+        #[command(subcommand)]
+        action: BacklogAction,
+    },
     /// Generate shell completions
     Completions {
         /// The shell to generate completions for
@@ -102,6 +107,19 @@ enum Command {
         #[arg(long, short, default_value = "30")]
         timeout: u64,
     },
+}
+
+#[derive(clap::Subcommand)]
+enum BacklogAction {
+    /// Register the API key of a Backlog space, read from stdin. Requires a
+    /// running Agentium, which checks the key before keeping it in the Keychain
+    Login {
+        /// The space host, e.g. example.backlog.jp
+        #[arg(long)]
+        space: String,
+    },
+    /// Remove the registered API key
+    Logout,
 }
 
 #[derive(clap::Subcommand)]
@@ -897,6 +915,81 @@ fn cli_request(request: serde_json::Value) -> anyhow::Result<serde_json::Value> 
             agentium_cli_socket_path().display()
         )
     })
+}
+
+fn run_backlog_action(action: BacklogAction) -> anyhow::Result<()> {
+    match action {
+        BacklogAction::Login { space } => {
+            let api_key = read_backlog_api_key()?;
+            let response = cli_request(serde_json::json!({
+                "type": "backlog_login",
+                "space": space,
+                "api_key": api_key,
+            }))?;
+            println!(
+                "Signed in to {space} as {}",
+                response["user"].as_str().unwrap_or_default()
+            );
+        }
+        BacklogAction::Logout => {
+            cli_request(serde_json::json!({ "type": "backlog_logout" }))?;
+            println!("Removed the Backlog API key");
+        }
+    }
+    Ok(())
+}
+
+/// The first line of stdin, read without echo when stdin is a terminal.
+fn read_backlog_api_key() -> anyhow::Result<String> {
+    let stdin = std::io::stdin();
+    let mut line = String::new();
+    if std::io::IsTerminal::is_terminal(&stdin) {
+        eprint!("Backlog API key: ");
+        let _echo_off = TerminalEchoOff::new()?;
+        stdin.read_line(&mut line)?;
+        eprintln!();
+    } else {
+        stdin.read_line(&mut line)?;
+    }
+    let api_key = line.trim().to_string();
+    anyhow::ensure!(!api_key.is_empty(), "no API key was given on stdin");
+    Ok(api_key)
+}
+
+/// Turns off echo on the terminal at stdin until dropped.
+struct TerminalEchoOff {
+    original: libc::termios,
+}
+
+impl TerminalEchoOff {
+    fn new() -> anyhow::Result<Self> {
+        let mut original = std::mem::MaybeUninit::<libc::termios>::uninit();
+        // SAFETY: `tcgetattr` fills `original` when it returns 0.
+        if unsafe { libc::tcgetattr(libc::STDIN_FILENO, original.as_mut_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // SAFETY: initialized by the successful `tcgetattr` above.
+        let original = unsafe { original.assume_init() };
+        let mut silent = original;
+        silent.c_lflag &= !libc::ECHO;
+        // SAFETY: `silent` is a valid `termios` copied from the terminal's own.
+        if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &silent) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(Self { original })
+    }
+}
+
+impl Drop for TerminalEchoOff {
+    fn drop(&mut self) {
+        // SAFETY: restores the attributes `new` read from this terminal.
+        if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.original) } != 0 {
+            eprintln!(
+                "warning: could not turn terminal echo back on: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+    }
 }
 
 fn run_tab_action(action: TabAction) -> anyhow::Result<()> {
@@ -2331,7 +2424,7 @@ fn handle_cli_connection(
     }
 }
 
-// `task_info --update` can run several `gh pr list` / `bee pr list` / issue
+// `task_info --update` can run several `gh pr list` / Backlog PR list / issue
 // fetches; 10s was enough only for the `tab_*` requests this socket used to
 // carry. This timeout's job is just to not leak the connection thread if the
 // foreground never replies (which only happens if the whole app is stuck), so
@@ -2415,7 +2508,7 @@ fn handle_cli_request(
     }
 
     // `task_info` returns its own `Task`, unlike every other request below
-    // (which resolve synchronously): `--update` awaits `gh`/`bee` fetches, so
+    // (which resolve synchronously): `--update` awaits `gh`/Backlog fetches, so
     // this needs its own conversion to `Task<Value>` rather than the
     // `Task::ready` the other branches share.
     if request["type"].as_str() == Some("permission_request") {
@@ -2436,6 +2529,26 @@ fn handle_cli_request(
             cx,
         );
         return cx.spawn(async move |_this, _cx| match acknowledgement.await {
+            Ok(()) => serde_json::json!({ "ok": true }),
+            Err(error) => serde_json::json!({ "ok": false, "error": format!("{error:#}") }),
+        });
+    }
+
+    if request["type"].as_str() == Some("backlog_login") {
+        let login = app.backlog_login(
+            request["space"].as_str().unwrap_or_default(),
+            request["api_key"].as_str().unwrap_or_default().to_string(),
+            cx,
+        );
+        return cx.spawn(async move |_this, _cx| match login.await {
+            Ok(user) => serde_json::json!({ "ok": true, "user": user }),
+            Err(error) => serde_json::json!({ "ok": false, "error": format!("{error:#}") }),
+        });
+    }
+
+    if request["type"].as_str() == Some("backlog_logout") {
+        let logout = app.backlog_logout(cx);
+        return cx.spawn(async move |_this, _cx| match logout.await {
             Ok(()) => serde_json::json!({ "ok": true }),
             Err(error) => serde_json::json!({ "ok": false, "error": format!("{error:#}") }),
         });
@@ -3140,6 +3253,13 @@ fn main() {
             }
             return;
         }
+        Some(Command::Backlog { action }) => {
+            if let Err(error) = run_backlog_action(action) {
+                eprintln!("error: {error:#}");
+                std::process::exit(1);
+            }
+            return;
+        }
         Some(Command::Ready { timeout }) => {
             let socket_path = agentium_socket_path();
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout);
@@ -3240,10 +3360,10 @@ fn main() {
             language_model::init(cx);
             agentium::init_acp_host(cx);
 
-            // gh/bee availability checks in AgentiumApp wait for this signal:
+            // The gh availability check in AgentiumApp waits for this signal:
             // Finder launches start with a minimal PATH, so probing before the
-            // login shell environment lands would permanently disable those
-            // integrations for the session.
+            // login shell environment lands would permanently disable that
+            // integration for the session.
             let (env_loaded_tx, env_loaded_rx) = futures::channel::oneshot::channel::<()>();
             let env_loaded_rx = env_loaded_rx.shared();
             cx.set_global(agentium::codex_acp_view::LoginEnvironmentReady(env_loaded_rx.clone()));

@@ -583,6 +583,11 @@ dependencies = [
  "agent_ui",
  "anyhow",
  "assets",
+ "backlog-api-core",
+ "backlog-core",
+ "backlog-git",
+ "backlog-issue",
+ "backlog-user",
  "buffer_diff",
  "chrono",
  "clap",
@@ -2138,6 +2143,119 @@ dependencies = [
  "rustversion",
  "tower-layer",
  "tower-service",
+]
+
+[[package]]
+name = "backlog-api-core"
+version = "0.2.0"
+source = "git+https://github.com/safx/backlog-mcp-server-rust?rev=9a0014be72ec77c0f8284626c9c2a69e768b1b94#9a0014be72ec77c0f8284626c9c2a69e768b1b94"
+dependencies = [
+ "backlog-core",
+ "bytes 1.12.1",
+ "derive_builder",
+ "form_urlencoded",
+ "http 1.3.1",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "thiserror 2.0.21",
+ "url",
+]
+
+[[package]]
+name = "backlog-api-macros"
+version = "0.2.0"
+source = "git+https://github.com/safx/backlog-mcp-server-rust?rev=9a0014be72ec77c0f8284626c9c2a69e768b1b94#9a0014be72ec77c0f8284626c9c2a69e768b1b94"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.3",
+]
+
+[[package]]
+name = "backlog-core"
+version = "0.2.0"
+source = "git+https://github.com/safx/backlog-mcp-server-rust?rev=9a0014be72ec77c0f8284626c9c2a69e768b1b94#9a0014be72ec77c0f8284626c9c2a69e768b1b94"
+dependencies = [
+ "chrono",
+ "regex",
+ "schemars 1.0.4",
+ "serde",
+ "serde_json",
+ "serde_repr",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "backlog-domain-models"
+version = "0.2.0"
+source = "git+https://github.com/safx/backlog-mcp-server-rust?rev=9a0014be72ec77c0f8284626c9c2a69e768b1b94#9a0014be72ec77c0f8284626c9c2a69e768b1b94"
+dependencies = [
+ "backlog-core",
+ "chrono",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "backlog-git"
+version = "0.2.0"
+source = "git+https://github.com/safx/backlog-mcp-server-rust?rev=9a0014be72ec77c0f8284626c9c2a69e768b1b94#9a0014be72ec77c0f8284626c9c2a69e768b1b94"
+dependencies = [
+ "backlog-api-core",
+ "backlog-api-macros",
+ "backlog-core",
+ "chrono",
+ "derive_builder",
+ "serde",
+ "serde_json",
+ "url",
+]
+
+[[package]]
+name = "backlog-issue"
+version = "0.2.0"
+source = "git+https://github.com/safx/backlog-mcp-server-rust?rev=9a0014be72ec77c0f8284626c9c2a69e768b1b94#9a0014be72ec77c0f8284626c9c2a69e768b1b94"
+dependencies = [
+ "backlog-api-core",
+ "backlog-api-macros",
+ "backlog-core",
+ "backlog-domain-models",
+ "chrono",
+ "derive_builder",
+ "serde",
+ "serde_json",
+ "serde_repr",
+]
+
+[[package]]
+name = "backlog-user"
+version = "0.2.0"
+source = "git+https://github.com/safx/backlog-mcp-server-rust?rev=9a0014be72ec77c0f8284626c9c2a69e768b1b94#9a0014be72ec77c0f8284626c9c2a69e768b1b94"
+dependencies = [
+ "backlog-api-core",
+ "backlog-api-macros",
+ "backlog-core",
+ "backlog-domain-models",
+ "backlog-issue",
+ "backlog-watching",
+ "chrono",
+ "derive_builder",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "backlog-watching"
+version = "0.2.0"
+source = "git+https://github.com/safx/backlog-mcp-server-rust?rev=9a0014be72ec77c0f8284626c9c2a69e768b1b94#9a0014be72ec77c0f8284626c9c2a69e768b1b94"
+dependencies = [
+ "backlog-api-core",
+ "backlog-core",
+ "backlog-issue",
+ "chrono",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -4863,6 +4981,37 @@ checksum = "a41953f86f8a05768a6cda24def994fd2f424b04ec5c719cf89989779f199071"
 dependencies = [
  "powerfmt",
  "serde_core",
+]
+
+[[package]]
+name = "derive_builder"
+version = "0.20.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "507dfb09ea8b7fa618fcf76e953f4f5e192547945816d5358edffe39f6f94947"
+dependencies = [
+ "derive_builder_macro",
+]
+
+[[package]]
+name = "derive_builder_core"
+version = "0.20.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d5bcf7b024d6835cfb3d473887cd966994907effbe9227e8c8219824d06c4e8"
+dependencies = [
+ "darling 0.20.11",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.117",
+]
+
+[[package]]
+name = "derive_builder_macro"
+version = "0.20.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ab63b0e2bf4d5928aff72e83a7dace85d7bba5fe12dcc3c5a572d78caffd3f3c"
+dependencies = [
+ "derive_builder_core",
+ "syn 2.0.117",
 ]
 
 [[package]]
@@ -15957,6 +16106,7 @@ version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "82d20c4491bc164fa2f6c5d44565947a52ad80b9505d8e36f8d54c27c739fcd0"
 dependencies = [
+ "chrono",
  "dyn-clone",
  "indexmap 2.14.2",
  "ref-cast",

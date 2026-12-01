@@ -584,6 +584,11 @@ aws-sdk-s3 = { version = "1.15", default-features = false }
 aws-sigv4 = { version = "1.4.0", features = ["http1"] }
 aws-smithy-runtime-api = { version = "1.9.2", features = ["http-1x", "client"] }
 aws-smithy-types = { version = "1.3.4", features = ["http-body-1-x"] }
+backlog-api-core = { git = "https://github.com/safx/backlog-mcp-server-rust", rev = "9a0014be72ec77c0f8284626c9c2a69e768b1b94", default-features = false }
+backlog-core = { git = "https://github.com/safx/backlog-mcp-server-rust", rev = "9a0014be72ec77c0f8284626c9c2a69e768b1b94" }
+backlog-git = { git = "https://github.com/safx/backlog-mcp-server-rust", rev = "9a0014be72ec77c0f8284626c9c2a69e768b1b94", default-features = false }
+backlog-issue = { git = "https://github.com/safx/backlog-mcp-server-rust", rev = "9a0014be72ec77c0f8284626c9c2a69e768b1b94", default-features = false }
+backlog-user = { git = "https://github.com/safx/backlog-mcp-server-rust", rev = "9a0014be72ec77c0f8284626c9c2a69e768b1b94", default-features = false }
 backtrace = "0.3"
 base64 = "0.22"
 betlang = "0.1.1"
