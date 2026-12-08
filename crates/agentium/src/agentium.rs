@@ -1143,6 +1143,14 @@ struct InboxQuestionRow {
     error: Option<String>,
 }
 
+/// The agent a question came from, for the Asked by line closing it.
+struct QuestionAsker {
+    icon: Option<IconName>,
+    label: String,
+    /// Where a click goes; `None` while the tab is closed.
+    tab: Option<(usize, Entity<Pane>, Box<dyn workspace::ItemHandle>)>,
+}
+
 #[derive(Default)]
 struct InboxEntries {
     questions: Vec<InboxQuestionRow>,
@@ -5086,10 +5094,12 @@ impl AgentiumApp {
         match event {
             inbox_todo_view::InboxTodoViewEvent::Send { todo_ids, notes } => {
                 let todos = self.inbox_todos.clone();
+                let pending_questions = self.pending_questions();
                 let result = todos.update(cx, |todos, cx| {
                     todos.send(
                         todo_ids,
                         notes,
+                        &pending_questions,
                         |asker, message, cx| {
                             // Located now: the tab may have closed since the
                             // overview rendered its assignees.
@@ -9821,31 +9831,65 @@ impl AgentiumApp {
         for card in agent_cards {
             content = content.child(self.render_session_card(card, overview, &overview_entity, window, cx));
         }
-        content = content.child(overview_section_header("To do", &colors));
-        content = content.child(self.render_scope_todos(scope, overview, window, cx));
         // Questions stand on their own: a session with a pending question is
         // listed here whether or not an item is assigned to it.
-        let asking: Vec<_> = cards
+        let mut question_askers = HashMap::new();
+        for card in &cards {
+            for question_id in &card.question_ids {
+                question_askers.insert(
+                    *question_id,
+                    QuestionAsker {
+                        icon: Some(card.icon),
+                        label: card.title.clone(),
+                        tab: Some((card.arena_index, card.pane.clone(), card.item.boxed_clone())),
+                    },
+                );
+            }
+        }
+        // One pass over the questions keeps them in the order they were
+        // asked, and lists once a question whose tab closed while its session
+        // went on in another tab.
+        let question_ids: Vec<u64> = self
+            .inbox_questions
             .iter()
-            .filter(|card| !card.question_ids.is_empty())
-            .map(|card| (card.title.clone(), card.question_ids.clone()))
+            .filter(|question| {
+                question_askers.contains_key(&question.id)
+                    || (question.live_tab().is_none()
+                        && self.question_in_scope(question, &arena_ids, &paths, cx))
+            })
+            .map(|question| question.id)
             .collect();
-        let closed_questions: Vec<_> = self.inbox_questions.iter()
-            .filter(|question| question.live_tab().is_none() && self.question_in_scope(question, &arena_ids, &paths, cx))
-            .map(|question| (question.id, question.arena_name.clone())).collect();
-        if !asking.is_empty() || !closed_questions.is_empty() {
-            content = content.child(overview_section_header("Questions", &colors));
+        // Before To do while one waits for an answer: a proposal below may
+        // depend on it, and the user would otherwise reach its Go first.
+        let questions_first = self
+            .inbox_questions
+            .iter()
+            .any(|question| question.resolution.is_none() && question_ids.contains(&question.id));
+        let mut questions_section = Vec::new();
+        if !question_ids.is_empty() {
+            questions_section
+                .push(overview_section_header("Questions", &colors).into_any_element());
+            questions_section.push(
+                v_flex()
+                    .min_w_0()
+                    .flex_shrink_0()
+                    .gap_2()
+                    .children(self.render_scope_questions(
+                        &question_ids,
+                        question_askers,
+                        overview,
+                        &overview_entity,
+                        cx,
+                    ))
+                    .into_any_element(),
+            );
         }
-        for (title, question_ids) in asking {
-            content = content.child(v_flex().min_w_0().flex_shrink_0().gap_2().p_3().border_1().border_color(colors.border).rounded_md()
-                .child(Label::new(title))
-                .child(self.render_agent_questions(&question_ids, overview, &overview_entity, cx)));
+        if questions_first {
+            content = content.children(questions_section.drain(..));
         }
-        for (question_id, arena_name) in closed_questions {
-            content = content.child(v_flex().min_w_0().flex_shrink_0().gap_2().p_3().border_1().border_color(colors.border).rounded_md()
-                .child(Label::new(format!("{arena_name} · Agent not restored")))
-                .child(self.render_agent_questions(&[question_id], overview, &overview_entity, cx)));
-        }
+        content = content.child(overview_section_header("To do", &colors));
+        content = content.child(self.render_scope_todos(scope, overview, window, cx));
+        content = content.children(questions_section);
         content.into_any_element()
     }
 
@@ -10095,42 +10139,115 @@ impl AgentiumApp {
         matching.next().is_none() && arena_ids.contains(&arena.entity_id())
     }
 
-    /// One agent's pending questions, with its answered ones folded below.
-    fn render_agent_questions(
+    /// The scope's questions as one list, like To do: those awaiting an
+    /// answer, then those the agent went on assuming, then the answered ones
+    /// folded like Done.
+    fn render_scope_questions(
         &mut self,
         question_ids: &[u64],
-        overview: &mut task_overview::TaskOverview,
+        mut askers: HashMap<u64, QuestionAsker>,
+        overview: &task_overview::TaskOverview,
         overview_entity: &Entity<task_overview::TaskOverview>,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let Some(section_id) = question_ids.first().copied() else {
-            return div().into_any_element();
-        };
-        let mut questions: Vec<_> = self.collect_inbox_entries(cx).questions.into_iter()
-            .filter(|row| question_ids.contains(&row.id)).collect();
-        questions.sort_by_key(|row| row.assumed);
-        let history: Vec<_> = self.inbox_questions.iter().filter(|question| question_ids.contains(&question.id))
-            .filter_map(|question| question.resolution.as_ref().map(|resolution| (question.question.clone(), resolution.clone()))).collect();
-        let count = questions.len();
-        let expanded = !overview.collapsed_questions.contains(&section_id);
-        let overview_entity = overview_entity.clone();
-        let colors = cx.theme().colors().clone();
-        let mut section = v_flex().min_w_0().flex_shrink_0().gap_2().child(
-            Button::new(SharedString::from(format!("agent-questions-{section_id}")), format!("{} Questions · {count}", if expanded { "▾" } else { "▸" }))
-                .on_click(move |_, _, cx| overview_entity.update(cx, |overview, cx| {
-                    if !overview.collapsed_questions.remove(&section_id) { overview.collapsed_questions.insert(section_id); }
-                    cx.notify();
-                }))
-        );
-        if expanded {
-            section = section.children(questions.into_iter().map(|row| self.render_inbox_question(row, cx)));
-            section = section.children(history.into_iter().rev().map(|(question, resolution)| {
-                v_flex().gap_1().p_2().border_1().border_color(colors.border_variant).rounded_md()
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(question))
-                    .child(div().text_sm().child(resolution))
-            }));
+    ) -> Vec<AnyElement> {
+        let mut pending: Vec<_> = self
+            .collect_inbox_entries(cx)
+            .questions
+            .into_iter()
+            .filter(|row| question_ids.contains(&row.id))
+            .collect();
+        pending.sort_by_key(|row| row.assumed);
+        let answered: Vec<_> = self
+            .inbox_questions
+            .iter()
+            .filter(|question| question_ids.contains(&question.id))
+            .filter_map(|question| {
+                Some((
+                    question.id,
+                    question.question.clone(),
+                    question.resolution.clone()?,
+                ))
+            })
+            .collect();
+        let mut elements = Vec::new();
+        for row in pending {
+            let asked_by = self.question_asker(row.id, &mut askers);
+            elements.push(self.render_inbox_question(row, asked_by, cx));
         }
-        section.into_any_element()
+        if answered.is_empty() {
+            return elements;
+        }
+        let shown = overview.show_answered_questions;
+        let overview_entity = overview_entity.clone();
+        elements.push(
+            Button::new(
+                "answered-questions",
+                format!(
+                    "{} Answered · {}",
+                    inbox_todo_view::fold_arrow(shown),
+                    answered.len()
+                ),
+            )
+            .on_click(move |_, _, cx| {
+                overview_entity.update(cx, |overview, cx| {
+                    overview.show_answered_questions = !overview.show_answered_questions;
+                    cx.notify();
+                })
+            })
+            .into_any_element(),
+        );
+        if !shown {
+            return elements;
+        }
+        let border = cx.theme().colors().border_variant;
+        for (question_id, question, resolution) in answered.into_iter().rev() {
+            let asker_line = self
+                .question_asker(question_id, &mut askers)
+                .map(|asked_by| self.render_question_asker(question_id, asked_by, cx));
+            elements.push(
+                v_flex()
+                    .gap_1()
+                    .p_2()
+                    .border_1()
+                    .border_color(border)
+                    .rounded_md()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(question),
+                    )
+                    .child(div().text_sm().child(resolution))
+                    .children(asker_line)
+                    .into_any_element(),
+            );
+        }
+        elements
+    }
+
+    /// The live tab's card when the overview has one, otherwise the closed
+    /// tab, named the way To do names a closed assignee.
+    fn question_asker(
+        &self,
+        question_id: u64,
+        askers: &mut HashMap<u64, QuestionAsker>,
+    ) -> Option<QuestionAsker> {
+        if let Some(asker) = askers.remove(&question_id) {
+            return Some(asker);
+        }
+        let question = self
+            .inbox_questions
+            .iter()
+            .find(|question| question.id == question_id)?;
+        let (icon, name) = match question.asker.as_ref()? {
+            InboxAsker::ClaudeSession { .. } => (IconName::AiClaude, "Claude (closed)"),
+            InboxAsker::CodexAcp { .. } => (IconName::AiOpenAi, "Codex (closed)"),
+        };
+        Some(QuestionAsker {
+            icon: Some(icon),
+            label: format!("{name} · {}", question.arena_name),
+            tab: None,
+        })
     }
 
     /// The scope's To do list, created once per scope and fed the live state
@@ -10173,8 +10290,28 @@ impl AgentiumApp {
         for (todo_id, error) in &self.todo_session_errors {
             pending_sessions.entry(*todo_id).or_default().error = Some(error.clone());
         }
-        view.update(cx, |view, cx| view.set_assignees(assignees, pending_sessions, cx));
+        let pending_questions = self.pending_questions();
+        view.update(cx, |view, cx| {
+            view.set_assignees(assignees, pending_sessions, cx);
+            view.set_pending_questions(pending_questions, cx);
+        });
         view.into_any_element()
+    }
+
+    /// Unanswered `todo ask` questions, for To do to show beside the
+    /// proposals of the agents that asked them.
+    fn pending_questions(&self) -> Vec<inbox_todo_view::PendingQuestion> {
+        self.inbox_questions
+            .iter()
+            .filter(|question| question.resolution.is_none() && !question.assumed)
+            .filter_map(|question| {
+                Some(inbox_todo_view::PendingQuestion {
+                    id: question.id,
+                    asker: question.asker.clone()?,
+                    question: question.question.clone(),
+                })
+            })
+            .collect()
     }
 
     /// Where each assignee of the view's open items is now: its tab title
@@ -11151,7 +11288,12 @@ impl AgentiumApp {
         let question_rows = entries
             .questions
             .into_iter()
-            .map(|row| self.render_inbox_question(row, cx))
+            .map(|row| {
+                div()
+                    .mx_1()
+                    .child(self.render_inbox_question(row, None, cx))
+                    .into_any_element()
+            })
             .collect::<Vec<_>>();
         let permission_count = entries.permission.len();
         let failed_count = entries.failed.len();
@@ -11358,7 +11500,12 @@ impl AgentiumApp {
             .into_any_element()
     }
 
-    fn render_inbox_question(&self, row: InboxQuestionRow, cx: &mut Context<Self>) -> AnyElement {
+    fn render_inbox_question(
+        &self,
+        row: InboxQuestionRow,
+        asked_by: Option<QuestionAsker>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let colors = cx.theme().colors().clone();
         let status_colors = cx.theme().status().clone();
         let question_id = row.id;
@@ -11428,27 +11575,81 @@ impl AgentiumApp {
             .collect::<Vec<_>>();
 
         v_flex()
-            .mx_1()
             .px_2()
             .py_1()
             .gap_1()
             .rounded_md()
-            .bg(if row.is_active {
-                colors.element_selected
+            .border_1()
+            .border_color(if row.is_active {
+                colors.text_accent
             } else {
-                colors.element_background
+                gpui::transparent_black()
             })
+            .bg(colors.element_background)
             .child(
-                div()
-                    .id(SharedString::from(format!("inbox-question-{question_id}")))
-                    .cursor_pointer()
-                    .hover(|d| d.text_color(colors.text_accent))
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(row.question)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.open_inbox_question(question_id, window, cx);
-                    })),
+                h_flex()
+                    .gap_2()
+                    .items_start()
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("inbox-question-{question_id}")))
+                            .flex_1()
+                            .min_w_0()
+                            .cursor_pointer()
+                            .hover(|d| d.text_color(colors.text_accent))
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(row.question)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.open_inbox_question(question_id, window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new(
+                            SharedString::from(format!("inbox-question-{question_id}-send")),
+                            "Go",
+                        )
+                        .label_size(LabelSize::Small)
+                        .disabled(if has_options {
+                            selected.is_none()
+                        } else {
+                            !has_note
+                        })
+                        .on_click(cx.listener(
+                            move |this, _: &ClickEvent, window, cx| {
+                                this.answer_inbox_question(question_id, selected, window, cx);
+                            },
+                        )),
+                    )
+                    .child({
+                        // Skip closes the question at once, with nothing to
+                        // undo it, unlike a To do item's Skip that waits for
+                        // the batch button; the menu asks a second time.
+                        let app = cx.entity().downgrade();
+                        PopoverMenu::new(SharedString::from(format!(
+                            "inbox-question-{question_id}-skip-menu"
+                        )))
+                        .menu(move |window, cx| {
+                            let app = app.clone();
+                            Some(ContextMenu::build(window, cx, move |menu, _, _| {
+                                menu.entry("Skip without answering", None, move |_, cx| {
+                                    app.update(cx, |this, cx| {
+                                        this.dismiss_inbox_question(question_id, cx)
+                                    })
+                                    .log_err();
+                                })
+                            }))
+                        })
+                        .trigger(
+                            Button::new(
+                                SharedString::from(format!("inbox-question-{question_id}-dismiss")),
+                                "Skip",
+                            )
+                            .label_size(LabelSize::Small),
+                        )
+                        .anchor(Anchor::TopRight)
+                        .attach(Anchor::BottomRight)
+                    }),
             )
             .child(
                 div()
@@ -11472,22 +11673,6 @@ impl AgentiumApp {
                         .child(editor),
                 )
             })
-            .child(Label::new(if row.assumed { "Continuing with recommended option" } else { "Awaiting answer" }).color(Color::Muted))
-            .when(true, |d| {
-                d.child(
-                    h_flex().justify_end().child(
-                        Button::new(
-                            SharedString::from(format!("inbox-question-{question_id}-send")),
-                            if row.assumed { "Confirm answer" } else { "Answer and resume" },
-                        )
-                        .disabled(if has_options { selected.is_none() } else { !has_note })
-                        .style(ButtonStyle::Filled)
-                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                            this.answer_inbox_question(question_id, selected, window, cx);
-                        })),
-                    ),
-                )
-            })
             .when_some(row.resume_hint, |d, hint| {
                 d.child(
                     div()
@@ -11504,19 +11689,43 @@ impl AgentiumApp {
                         .child(error),
                 )
             })
-            .child(
-                h_flex().justify_end().child(
-                    Button::new(
-                        SharedString::from(format!("inbox-question-{question_id}-dismiss")),
-                        "Skip question",
-                    )
-                    .style(ButtonStyle::Subtle)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                        this.dismiss_inbox_question(question_id, cx);
-                    })),
-                ),
-            )
+            .when_some(asked_by, |d, asked_by| {
+                d.child(self.render_question_asker(question_id, asked_by, cx))
+            })
             .into_any_element()
+    }
+
+    fn render_question_asker(
+        &self,
+        question_id: u64,
+        asked_by: QuestionAsker,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let hover = cx.theme().colors().element_hover;
+        let chip = inbox_todo_view::agent_chip(
+            SharedString::from(format!("inbox-question-{question_id}-asker")),
+            None,
+            asked_by.icon,
+            asked_by.label,
+            asked_by.tab.is_some(),
+            if asked_by.tab.is_some() {
+                "Click to open the tab".to_string()
+            } else {
+                "Tab closed".to_string()
+            },
+            cx,
+        );
+        let chip = match asked_by.tab {
+            Some((arena_index, pane, item)) => chip
+                .cursor_pointer()
+                .hover(move |d| d.bg(hover))
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.navigate_to_item(arena_index, &pane, item.as_ref(), window, cx);
+                }))
+                .into_any_element(),
+            None => chip.into_any_element(),
+        };
+        inbox_todo_view::asked_by_line(cx).child(chip)
     }
 
     /// Presence of each agent state across the task's open arenas, for the
@@ -11719,7 +11928,7 @@ impl AgentiumApp {
             .px_2()
             .py_1()
             .rounded_md()
-            .when(is_active, |d| d.bg(colors.element_selected))
+            .when(is_active, |d| d.bg(colors.element_background))
             .when(!is_active, |d| d.hover(|d| d.bg(colors.element_hover)))
             .cursor_pointer()
             .child(

@@ -280,10 +280,10 @@ fn send_button_label(choices: impl IntoIterator<Item = TodoChoice>) -> &'static 
 /// and closes them with `todo done <id>`.
 pub(crate) const TODO_REQUEST_HEADER: &str = "To do";
 
-pub(crate) fn todo_request_message(items: &[(&TodoItem, Option<&str>)]) -> String {
+pub(crate) fn todo_request_message(items: &[(&TodoItem, Option<&str>, &[OpenAsk])]) -> String {
     let blocks: Vec<String> = items
         .iter()
-        .map(|(item, note)| {
+        .map(|(item, note, asks)| {
             let mut block = format!("Go: #{} {}", item.id, item.title);
             if let Some(detail) = &item.detail {
                 push_item_field(&mut block, ":: ", detail);
@@ -291,13 +291,89 @@ pub(crate) fn todo_request_message(items: &[(&TodoItem, Option<&str>)]) -> Strin
             if let Some(note) = note {
                 push_item_field(&mut block, "Note: ", note);
             }
+            for ask in *asks {
+                push_item_field(&mut block, "Still open: ", &ask.describe());
+            }
             block
         })
         .collect();
+    let still_open = if items.iter().any(|(_, _, asks)| !asks.is_empty()) {
+        "\n\n`Still open:` lines are what the agent that proposed the item asked the user and the user has not answered or closed. This Go and its note do not answer them: if the work depends on one, ask with `agentium todo ask` before starting, and do not close them yourself."
+    } else {
+        ""
+    };
     format!(
-        "{TODO_REQUEST_HEADER}\n{}\n\nRun `agentium todo done <id>` for each item once it is finished.",
+        "{TODO_REQUEST_HEADER}\n{}{still_open}\n\nRun `agentium todo done <id>` for each item once it is finished.",
         blocks.join("\n\n")
     )
+}
+
+/// A question an agent asked with `todo ask` that the user has not answered.
+/// Questions it went on assuming the answer to are left out: by design they
+/// stand unless the user picks another option.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PendingQuestion {
+    pub(crate) id: u64,
+    pub(crate) asker: InboxAsker,
+    pub(crate) question: String,
+}
+
+/// Something the agent that proposed an item asked of the user, still open.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum OpenAsk {
+    UserTask { id: u64, title: String },
+    Question { id: u64, question: String },
+}
+
+impl OpenAsk {
+    fn describe(&self) -> String {
+        match self {
+            OpenAsk::UserTask { id, title } => format!("#{id} You do: {title}"),
+            OpenAsk::Question { id, question } => format!("#{id} Question: {question}"),
+        }
+    }
+}
+
+/// The open You do items of the same task and the unanswered questions of
+/// the session that proposed `proposal`. The link between a proposal and the
+/// decisions it waits on is not recorded, so a user could Go it without
+/// seeing that its agent still waits on them; these are shown beside it.
+pub(crate) fn open_asks(
+    proposal: &TodoItem,
+    items: &[TodoItem],
+    questions: &[PendingQuestion],
+) -> Vec<OpenAsk> {
+    if proposal.kind != InboxTodoKind::Proposal {
+        return Vec::new();
+    }
+    let TodoCreator::Session { asker } = &proposal.created_by else {
+        return Vec::new();
+    };
+    let same_place = |item: &TodoItem| match (item.task_id, proposal.task_id) {
+        (Some(item_task), Some(proposal_task)) => item_task == proposal_task,
+        (None, None) => item.arena_path == proposal.arena_path,
+        _ => false,
+    };
+    let user_tasks = items
+        .iter()
+        .filter(|item| {
+            item.is_open()
+                && item.kind == InboxTodoKind::UserTask
+                && item.created_by == proposal.created_by
+                && same_place(item)
+        })
+        .map(|item| OpenAsk::UserTask {
+            id: item.id,
+            title: item.title.clone(),
+        });
+    let questions = questions
+        .iter()
+        .filter(|question| &question.asker == asker)
+        .map(|question| OpenAsk::Question {
+            id: question.id,
+            question: question.question.clone(),
+        });
+    user_tasks.chain(questions).collect()
 }
 
 // A note at the end of a long detail line was misread as applying to every
@@ -1017,6 +1093,10 @@ impl InboxTodos {
         let item = self.item_mut(todo_id)?;
         anyhow::ensure!(item.is_open(), "To do item #{todo_id} is already done");
         anyhow::ensure!(
+            item.kind != InboxTodoKind::UserTask || by == TodoCreator::Human,
+            "To do item #{todo_id} is a You do item: only the user closes it, from Task Overview"
+        );
+        anyhow::ensure!(
             item.may_write(&by),
             "only an assigned session can close To do item #{todo_id}; run `agentium todo take {todo_id}` first"
         );
@@ -1051,6 +1131,10 @@ impl InboxTodos {
             .transpose()?;
         let item = self.item_mut(todo_id)?;
         anyhow::ensure!(item.is_open(), "To do item #{todo_id} is already done");
+        anyhow::ensure!(
+            item.kind != InboxTodoKind::UserTask || *by == TodoCreator::Human,
+            "To do item #{todo_id} is a You do item: only the user edits it"
+        );
         anyhow::ensure!(
             item.may_write(by),
             "only an assigned session can edit To do item #{todo_id}; run `agentium todo take {todo_id}` first"
@@ -1113,6 +1197,7 @@ impl InboxTodos {
         &mut self,
         todo_ids: &[u64],
         notes: &HashMap<u64, String>,
+        pending_questions: &[PendingQuestion],
         mut deliver: impl FnMut(&InboxAsker, &str, &mut App) -> anyhow::Result<()>,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<SendReport> {
@@ -1195,10 +1280,24 @@ impl InboxTodos {
             }
         }
         for (asker, ids) in &go_by_asker {
-            let entries: Vec<(&TodoItem, Option<&str>)> = ids
+            let items: Vec<&TodoItem> = ids
                 .iter()
                 .filter_map(|todo_id| self.item(*todo_id))
-                .map(|item| (item, valid_notes.get(&item.id).and_then(|note| note.as_deref())))
+                .collect();
+            let asks: Vec<Vec<OpenAsk>> = items
+                .iter()
+                .map(|item| open_asks(item, &self.items, pending_questions))
+                .collect();
+            let entries: Vec<(&TodoItem, Option<&str>, &[OpenAsk])> = items
+                .iter()
+                .zip(&asks)
+                .map(|(item, asks)| {
+                    (
+                        *item,
+                        valid_notes.get(&item.id).and_then(|note| note.as_deref()),
+                        asks.as_slice(),
+                    )
+                })
                 .collect();
             let body = with_from_line("Task Overview", &todo_request_message(&entries));
             match deliver(asker, &body, cx) {
@@ -1415,6 +1514,7 @@ pub(crate) struct InboxTodoView {
     scope: TodoScope,
     assignees: HashMap<u64, Vec<AssigneeRow>>,
     pending_sessions: HashMap<u64, PendingSession>,
+    pending_questions: Vec<PendingQuestion>,
     /// Shown items' titles and details, kept across renders because the
     /// user's text selection lives in the entity.
     texts: HashMap<(u64, ItemText), Entity<Markdown>>,
@@ -1447,6 +1547,7 @@ impl InboxTodoView {
             scope,
             assignees: HashMap::new(),
             pending_sessions: HashMap::new(),
+            pending_questions: Vec::new(),
             texts: HashMap::new(),
             overflowing_details: HashSet::new(),
             expanded_details: HashSet::new(),
@@ -1485,6 +1586,18 @@ impl InboxTodoView {
         if self.assignees != assignees || self.pending_sessions != pending_sessions {
             self.assignees = assignees;
             self.pending_sessions = pending_sessions;
+            cx.notify();
+        }
+    }
+
+    /// Called by the overview on every render, like `set_assignees`.
+    pub(crate) fn set_pending_questions(
+        &mut self,
+        pending_questions: Vec<PendingQuestion>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pending_questions != pending_questions {
+            self.pending_questions = pending_questions;
             cx.notify();
         }
     }
@@ -1748,15 +1861,7 @@ impl InboxTodoView {
         // nothing over; its assignee only names the agent that asked.
         let editable = item.kind == InboxTodoKind::Proposal;
         v_flex().min_w_0().gap_1().when(editable || !rows.is_empty(), |column| column.child(
-        h_flex()
-            .flex_wrap()
-            .justify_end()
-            .gap_2()
-            .items_center()
-            .text_xs()
-            .when(!editable, |row| {
-                row.child(div().text_color(colors.text_muted).child("Asked by"))
-            })
+        if editable { assignee_line() } else { asked_by_line(cx) }
             .when(rows.is_empty(), |row| {
                 row.child(div().text_color(colors.text_muted).child("Unassigned"))
             })
@@ -1771,26 +1876,17 @@ impl InboxTodoView {
                     (None, false, None) => "Tab closed · click to restore".to_string(),
                     (None, false, Some(_)) => format!("{} · click to open", assignee.state_label),
                 };
-                h_flex()
-                    .id(SharedString::from(format!("todo-assignee-{todo_id}-{index}")))
-                    .gap_1()
-                    .items_center()
-                    .px_1()
-                    .rounded_sm()
+                agent_chip(
+                    SharedString::from(format!("todo-assignee-{todo_id}-{index}")),
+                    editable.then_some(dot_color),
+                    assignee.icon,
+                    assignee.label,
+                    assignee.state_color.is_some(),
+                    tooltip,
+                    cx,
+                )
                     .cursor_pointer()
                     .hover(|d| d.bg(colors.element_hover))
-                    .tooltip(ui::Tooltip::text(tooltip))
-                    .when(editable, |row| {
-                        row.child(div().size(gpui::px(8.0)).rounded_full().bg(dot_color))
-                    })
-                    .when_some(assignee.icon, |row, icon| {
-                        row.child(Icon::new(icon).size(IconSize::XSmall))
-                    })
-                    .child(
-                        div()
-                            .when(assignee.state_color.is_none(), |d| d.text_color(colors.text_muted))
-                            .child(assignee.label),
-                    )
                     .when(editable && assignee.state_color.is_some(), |row| {
                         row.child(
                             Button::new(
@@ -1925,6 +2021,7 @@ impl InboxTodoView {
             rows.iter().any(|row| row.busy && holders.contains(&row.asker))
         });
         let status = item_status(item, working, todos.is_interrupted(todo_id));
+        let asks = open_asks(item, todos.items(), &self.pending_questions);
         let status_colors = cx.theme().status().clone();
         v_flex()
             .flex_shrink_0()
@@ -2000,6 +2097,16 @@ impl InboxTodoView {
                     )
                 },
             )
+            .when(!asks.is_empty(), |d| {
+                d.child(
+                    v_flex()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(status_colors.warning)
+                        .child("Still open from the agent that proposed this:")
+                        .children(asks.iter().map(|ask| div().min_w_0().child(ask.describe()))),
+                )
+            })
             .child(self.render_assignees(item, cx))
             .when_some(
                 choice.and_then(|_| self.note_editors.get(&todo_id).cloned()),
@@ -2114,8 +2221,56 @@ impl InboxTodoView {
     }
 }
 
-fn fold_arrow(shown: bool) -> &'static str {
+pub(crate) fn fold_arrow(shown: bool) -> &'static str {
     if shown { "▾" } else { "▸" }
+}
+
+/// The right-aligned line of agents under an item.
+fn assignee_line() -> gpui::Div {
+    h_flex()
+        .flex_wrap()
+        .justify_end()
+        .gap_2()
+        .items_center()
+        .text_xs()
+}
+
+/// The line closing a You do item or a question, naming the agent that
+/// asked; add its chips.
+pub(crate) fn asked_by_line(cx: &App) -> gpui::Div {
+    assignee_line().child(
+        div()
+            .text_color(cx.theme().colors().text_muted)
+            .child("Asked by"),
+    )
+}
+
+/// An agent named under an item: its icon and tab title, muted while the tab
+/// is closed. A caller that handles a click adds the pointer and hover too.
+pub(crate) fn agent_chip(
+    id: SharedString,
+    dot: Option<Hsla>,
+    icon: Option<IconName>,
+    label: impl Into<SharedString>,
+    open: bool,
+    tooltip: String,
+    cx: &App,
+) -> gpui::Stateful<gpui::Div> {
+    let muted = cx.theme().colors().text_muted;
+    h_flex()
+        .id(id)
+        .gap_1()
+        .items_center()
+        .px_1()
+        .rounded_sm()
+        .tooltip(ui::Tooltip::text(tooltip))
+        .when_some(dot, |chip, dot| {
+            chip.child(div().size(gpui::px(8.0)).rounded_full().bg(dot))
+        })
+        .when_some(icon, |chip, icon| {
+            chip.child(Icon::new(icon).size(IconSize::XSmall))
+        })
+        .child(div().when(!open, |d| d.text_color(muted)).child(label.into()))
 }
 
 fn kind_rank(kind: InboxTodoKind) -> u8 {
@@ -2426,6 +2581,7 @@ mod tests {
         advance_pending_restores, find_item_location, parse_todo_file, prune_done,
         record_restore_launch, send_button_label, todo_request_message, todo_restore_plan,
         check_sort, todo_display_key, ItemStatus, item_status, STALE_AFTER, TextStyles,
+        OpenAsk, PendingQuestion, open_asks,
     };
     use crate::InboxAsker;
     use crate::arena::Arena;
@@ -2616,6 +2772,84 @@ mod tests {
         });
         // Done items reject every further write.
         assert!(todos.update(cx, |todos, cx| todos.assign(id, assignee("s3", None), cx)).is_err());
+    }
+
+    #[gpui::test]
+    fn a_you_do_item_is_closed_and_edited_only_by_the_user(cx: &mut TestAppContext) {
+        let todos = store(cx);
+        let mut next_id = 1;
+        let id = todos.update(cx, |todos, cx| {
+            todos.add(session_draft(InboxTodoKind::UserTask, "Choose the format", "s1", false), &mut next_id, cx).unwrap()
+        });
+        let asker = TodoCreator::Session { asker: claude("s1") };
+        todos.read_with(cx, |todos, _| assert!(todos.item(id).unwrap().is_assigned_to(&claude("s1"))));
+        let result = todos.update(cx, |todos, cx| todos.done(id, asker.clone(), TodoOutcome::Completed, None, cx));
+        assert!(result.is_err());
+        let result = todos.update(cx, |todos, cx| todos.update(id, &asker, Some("Chose JSON"), None, cx));
+        assert!(result.is_err());
+        todos
+            .update(cx, |todos, cx| todos.done(id, TodoCreator::Human, TodoOutcome::Completed, None, cx))
+            .unwrap();
+        todos.read_with(cx, |todos, _| {
+            let item = todos.item(id).unwrap();
+            assert_eq!(item.state, TodoState::Done);
+            assert_eq!(item.title, "Choose the format");
+        });
+    }
+
+    #[gpui::test]
+    fn a_proposal_shows_and_its_go_carries_what_its_agent_still_waits_on(cx: &mut TestAppContext) {
+        let todos = store(cx);
+        let mut next_id = 1;
+        let task = Uuid::new_v4();
+        let in_task = |draft: TodoDraft| TodoDraft { task_id: Some(task), ..draft };
+        let [proposal, choose, checked, _other_agent, _other_task, human] = todos.update(cx, |todos, cx| {
+            [
+                in_task(session_draft(InboxTodoKind::Proposal, "Implement", "s1", false)),
+                in_task(session_draft(InboxTodoKind::UserTask, "Choose the format", "s1", false)),
+                in_task(session_draft(InboxTodoKind::UserTask, "Check the lane", "s1", false)),
+                in_task(session_draft(InboxTodoKind::UserTask, "Push", "s2", false)),
+                session_draft(InboxTodoKind::UserTask, "Elsewhere", "s1", false),
+                in_task(draft(InboxTodoKind::Proposal, "Human idea", None)),
+            ]
+            .map(|draft| todos.add(draft, &mut next_id, cx).unwrap())
+        });
+        todos
+            .update(cx, |todos, cx| todos.done(checked, TodoCreator::Human, TodoOutcome::Completed, None, cx))
+            .unwrap();
+        let questions = [
+            PendingQuestion { id: 40, asker: claude("s1"), question: "JST or UTC?".to_string() },
+            PendingQuestion { id: 41, asker: claude("s2"), question: "Retry?".to_string() },
+        ];
+        todos.read_with(cx, |todos, _| {
+            let asks = |id| open_asks(todos.item(id).unwrap(), todos.items(), &questions);
+            assert_eq!(
+                asks(proposal),
+                vec![
+                    OpenAsk::UserTask { id: choose, title: "Choose the format".to_string() },
+                    OpenAsk::Question { id: 40, question: "JST or UTC?".to_string() },
+                ]
+            );
+            assert!(asks(human).is_empty());
+            assert!(asks(choose).is_empty());
+        });
+
+        let sent = Rc::new(RefCell::new(Vec::new()));
+        todos.update(cx, |todos, cx| {
+            todos.set_choice(proposal, Some(TodoChoice::Go), cx);
+            let sent = sent.clone();
+            todos
+                .send(&[proposal], &HashMap::new(), &questions, move |_, text, _| {
+                    sent.borrow_mut().push(text.to_string());
+                    Ok(())
+                }, cx)
+                .unwrap();
+        });
+        let sent = sent.borrow();
+        assert!(sent[0].contains(&format!(
+            "Go: #{proposal} Implement\n  Still open: #{choose} You do: Choose the format\n  Still open: #40 Question: JST or UTC?\n"
+        )));
+        assert!(sent[0].contains("This Go and its note do not answer them"));
     }
 
     #[gpui::test]
@@ -2857,7 +3091,7 @@ mod tests {
             let id = todos.add(draft(InboxTodoKind::Proposal, "Conditioned", None), &mut next_id, cx).unwrap();
             todos.assign(id, assignee("s1", None), cx).unwrap();
             todos.set_choice(id, Some(TodoChoice::Go), cx);
-            todos.send(&[id], &HashMap::from([(id, "only on main".to_string())]), |_, _, _| Ok(()), cx).unwrap();
+            todos.send(&[id], &HashMap::from([(id, "only on main".to_string())]), &[], |_, _, _| Ok(()), cx).unwrap();
             todos.unassign(id, &claude("s1"), cx).unwrap();
             todos.take(id, assignee("s2", None), cx).unwrap();
             id
@@ -2876,7 +3110,7 @@ mod tests {
             for id in ids {
                 todos.set_choice(*id, Some(TodoChoice::Go), cx);
             }
-            todos.send(ids, &HashMap::new(), |_, _, _| Ok(()), cx).unwrap();
+            todos.send(ids, &HashMap::new(), &[], |_, _, _| Ok(()), cx).unwrap();
         });
     }
 
@@ -2937,7 +3171,7 @@ mod tests {
                 .unwrap();
             todos.set_choice(proposal, Some(TodoChoice::Go), cx);
             todos
-                .send(&[proposal], &HashMap::from([(proposal, "only on main".to_string())]), |_, _, _| Ok(()), cx)
+                .send(&[proposal], &HashMap::from([(proposal, "only on main".to_string())]), &[], |_, _, _| Ok(()), cx)
                 .unwrap();
             todos.session_stopped(&claude("s1"), cx);
             (proposal, user_task)
@@ -3013,7 +3247,7 @@ mod tests {
         // Delivery rejected: the Go items stay with their choices; the rest
         // still closed. The unassigned Go is reported.
         let result = todos.update(cx, |todos, cx| {
-            todos.send(&ids, &notes, |_, _, _| anyhow::bail!("tab is busy"), cx)
+            todos.send(&ids, &notes, &[], |_, _, _| anyhow::bail!("tab is busy"), cx)
         });
         let error = format!("{:#}", result.unwrap_err());
         assert!(error.contains("tab is busy") && error.contains("assign a session"));
@@ -3030,7 +3264,7 @@ mod tests {
         let delivered = Rc::new(RefCell::new(Vec::new()));
         let result = todos.update(cx, |todos, cx| {
             let delivered = delivered.clone();
-            todos.send(&[go_a, go_b], &notes, move |asker, text, _| {
+            todos.send(&[go_a, go_b], &notes, &[], move |asker, text, _| {
                 delivered.borrow_mut().push((asker.clone(), text.to_string()));
                 Ok(())
             }, cx)
@@ -3064,7 +3298,7 @@ mod tests {
         });
         let shared_notes = HashMap::from([(shared, "carefully".to_string())]);
         let result = todos.update(cx, |todos, cx| {
-            todos.send(&[shared], &shared_notes, |asker, _, _| {
+            todos.send(&[shared], &shared_notes, &[], |asker, _, _| {
                 if *asker == claude("s2") { anyhow::bail!("s2 is busy") } else { Ok(()) }
             }, cx)
         });
@@ -3077,7 +3311,7 @@ mod tests {
         let reached = Rc::new(RefCell::new(Vec::new()));
         let report = todos.update(cx, |todos, cx| {
             let reached = reached.clone();
-            todos.send(&[shared], &shared_notes, move |asker, _, _| {
+            todos.send(&[shared], &shared_notes, &[], move |asker, _, _| {
                 reached.borrow_mut().push(asker.clone());
                 Ok(())
             }, cx)
@@ -3100,13 +3334,13 @@ mod tests {
             todos.assign(y, assignee("s1", None), cx).unwrap();
             todos.set_choice(x, Some(TodoChoice::Go), cx);
             todos.set_choice(y, Some(TodoChoice::Go), cx);
-            todos.send(&[x], &HashMap::new(), |asker, _, _| {
+            todos.send(&[x], &HashMap::new(), &[], |asker, _, _| {
                 if *asker == claude("s2") { anyhow::bail!("s2 is busy") } else { Ok(()) }
             }, cx).unwrap_err();
             (x, y)
         });
         let result = todos.update(cx, |todos, cx| {
-            todos.send(&[x, y], &HashMap::new(), |asker, _, _| {
+            todos.send(&[x, y], &HashMap::new(), &[], |asker, _, _| {
                 if *asker == claude("s1") { anyhow::bail!("s1 is busy") } else { Ok(()) }
             }, cx)
         });
@@ -3124,7 +3358,7 @@ mod tests {
             todos.assign(id, assignee("s1", None), cx).unwrap();
             todos.assign(id, assignee("s2", None), cx).unwrap();
             todos.set_choice(id, Some(TodoChoice::Go), cx);
-            todos.send(&[id], &HashMap::from([(id, "N1".to_string())]), |asker, _, _| {
+            todos.send(&[id], &HashMap::from([(id, "N1".to_string())]), &[], |asker, _, _| {
                 if *asker == claude("s2") { anyhow::bail!("s2 is busy") } else { Ok(()) }
             }, cx).unwrap_err();
             id
@@ -3132,7 +3366,7 @@ mod tests {
         let reached = Rc::new(RefCell::new(Vec::new()));
         todos.update(cx, |todos, cx| {
             let reached = reached.clone();
-            todos.send(&[edited], &HashMap::from([(edited, "N2".to_string())]), move |asker, text, _| {
+            todos.send(&[edited], &HashMap::from([(edited, "N2".to_string())]), &[], move |asker, text, _| {
                 reached.borrow_mut().push((asker.clone(), text.contains("Note: N2")));
                 Ok(())
             }, cx)
@@ -3154,7 +3388,7 @@ mod tests {
         let sent = Rc::new(Cell::new(false));
         let result = todos.update(cx, |todos, cx| {
             let sent = sent.clone();
-            todos.send(&[long_id], &long_note, move |_, _, _| { sent.set(true); Ok(()) }, cx)
+            todos.send(&[long_id], &long_note, &[], move |_, _, _| { sent.set(true); Ok(()) }, cx)
         });
         assert!(result.is_err() && !sent.get());
         assert!(todos.read_with(cx, |todos, _| todos.item(long_id).unwrap().state == TodoState::Assigned));
@@ -3291,7 +3525,7 @@ mod tests {
         let a = item(3, "Add tests", Some("rebinding"));
         let b = item(8, "Open a PR", None);
         assert_eq!(
-            todo_request_message(&[(&a, Some("quickly")), (&b, None)]),
+            todo_request_message(&[(&a, Some("quickly"), &[]), (&b, None, &[])]),
             "To do\nGo: #3 Add tests\n  :: rebinding\n  Note: quickly\n\nGo: #8 Open a PR\n\nRun `agentium todo done <id>` for each item once it is finished."
         );
     }
@@ -3327,7 +3561,7 @@ mod tests {
             aside: false,
         };
         assert_eq!(
-            todo_request_message(&[(&item, Some("Tell me if anything else remains\nafter this"))]),
+            todo_request_message(&[(&item, Some("Tell me if anything else remains\nafter this"), &[])]),
             "To do\nGo: #926 Fix the flake\n  :: Retry once\n    then bisect\n  Note: Tell me if anything else remains\n    after this\n\nRun `agentium todo done <id>` for each item once it is finished."
         );
     }

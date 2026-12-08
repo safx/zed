@@ -280,11 +280,14 @@ enum TodoAction {
     /// open for someone else. From a plain shell it is the user's own item.
     Add {
         /// Something the user does (verify, configure), as `TITLE` or
-        /// `TITLE :: DETAIL`
+        /// `TITLE :: DETAIL`. Not for a decision: ask that with `todo ask`,
+        /// as a You do item has only Done and cannot carry the choice back.
+        /// Only the user closes it
         #[arg(long = "user-task", allow_hyphen_values = true, conflicts_with = "proposal")]
         user_task: Option<String>,
         /// Work an agent does once the user says Go, as `TITLE` or
-        /// `TITLE :: DETAIL`
+        /// `TITLE :: DETAIL`. Add it only once the decisions it needs are
+        /// answered
         #[arg(long, allow_hyphen_values = true)]
         proposal: Option<String>,
         /// Leave the item unassigned: it is not yours to do
@@ -311,7 +314,8 @@ enum TodoAction {
         #[arg(long)]
         unassign: bool,
     },
-    /// Close the item once it is finished (assigned agents only)
+    /// Close the item once it is finished (assigned agents only; a You do
+    /// item is closed by the user)
     Done {
         /// The item id from `todo list`
         id: u64,
@@ -319,7 +323,8 @@ enum TodoAction {
         #[arg(long, allow_hyphen_values = true)]
         note: Option<String>,
     },
-    /// Edit the item's title or detail (assigned agents only)
+    /// Edit the item's title or detail (assigned agents only; not a You do
+    /// item)
     Update {
         /// The item id from `todo list`
         id: u64,

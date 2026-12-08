@@ -20,8 +20,8 @@ pub(crate) struct TaskOverview {
     /// The task's To do list; rebuilt when the scope changes.
     pub(crate) todo_view: Option<Entity<InboxTodoView>>,
     pub(crate) show_context: std::collections::HashSet<EntityId>,
-    /// Question sections the user folded, by their first question id.
-    pub(crate) collapsed_questions: std::collections::HashSet<u64>,
+    /// The answered questions are unfolded, as To do's Done can be.
+    pub(crate) show_answered_questions: bool,
     expanded_messages: HashMap<(EntityId, &'static str), String>,
     _subscription: Subscription,
 }
@@ -34,7 +34,7 @@ impl TaskOverview {
             app: app.downgrade(),
             focus_handle: cx.focus_handle(),
             todo_view: None,
-            collapsed_questions: Default::default(),
+            show_answered_questions: false,
             show_context: Default::default(),
             expanded_messages: HashMap::new(),
             _subscription: subscription,
