@@ -89,7 +89,6 @@ pub enum SvgViewEvent {
 
 pub struct SvgView {
     item: Entity<SvgItem>,
-    project: Entity<Project>,
     focus_handle: FocusHandle,
     current_image: Option<Result<Arc<RenderImage>, SharedString>>,
     _refresh: Task<()>,
@@ -114,16 +113,11 @@ impl SvgView {
 
     fn render_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.buffer(cx).read(cx).text();
-        // Relative `<image href>` paths are resolved against the SVG's own directory.
-        let resources_dir = self
-            .project
-            .read(cx)
-            .absolute_path(&self.item.read(cx).project_path, cx)
-            .and_then(|path| path.parent().map(|parent| parent.to_path_buf()));
+        // Relative `<image href>` paths do not resolve: GPUI, now an external crate, parses
+        // with fixed `usvg::Options` and offers no way to set `resources_dir`.
         let renderer = cx.svg_renderer();
         let render_task = cx.background_spawn(async move {
-            let svg =
-                renderer.parse_svg_with_resources_dir(text.as_bytes(), resources_dir.as_deref())?;
+            let svg = renderer.parse_svg(text.as_bytes())?;
             renderer.render_parsed(&svg, 1.0)
         });
         self._refresh = cx.spawn_in(window, async move |this, cx| {
@@ -285,7 +279,7 @@ impl ProjectItem for SvgView {
     type Item = SvgItem;
 
     fn for_project_item(
-        project: Entity<Project>,
+        _project: Entity<Project>,
         _pane: Option<&workspace::Pane>,
         item: Entity<Self::Item>,
         window: &mut Window,
@@ -310,7 +304,6 @@ impl ProjectItem for SvgView {
         );
         let mut view = Self {
             item,
-            project,
             focus_handle: cx.focus_handle(),
             current_image: None,
             _refresh: Task::ready(()),

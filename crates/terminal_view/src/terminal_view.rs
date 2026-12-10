@@ -29,6 +29,7 @@ use std::{
     collections::HashSet,
     ops::Range as StdRange,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::Arc,
     time::Duration,
 };

@@ -1005,7 +1005,9 @@ impl AgentServer for CodexAcpServer {
             let connection = AcpConnection::stdio_with_options(
                 CODEX_ID.into(),
                 project,
-                launch.command,
+                project::agent_server_store::ResolvedAgentServerCommand::without_installation_lease(
+                    launch.command,
+                ),
                 store,
                 launch.default_mode,
                 launch.default_config_options,
@@ -1762,15 +1764,16 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         let (project, workspace, cx) = setup(cx).await;
-        cx.update(|_, cx| crate::init_acp_host(cx));
+        cx.update(|_, cx| {
+            crate::init_acp_host(cx);
+            // The test platform drops system notifications until an identity is set.
+            cx.set_app_identity("dev.agentium.Agentium", "Agentium");
+        });
         let view = fake_tab(FakeAcpAgentServer::new(), "/arena", project, &workspace, cx);
         cx.run_until_parked();
         cx.deactivate_window();
-        let has_popup = |cx: &VisualTestContext| {
-            cx.windows()
-                .iter()
-                .any(|window| window.downcast::<agent_ui::AgentNotification>().is_some())
-        };
+        let has_popup =
+            |cx: &VisualTestContext| !cx.delivered_system_notifications().is_empty();
         view.update_in(cx, |view, window, cx| {
             view.send_message("[from: Reviewer]\nReview done", true, window, cx)
         })
@@ -2429,12 +2432,11 @@ mod tests {
                 cx,
             )
         });
-        arena.update(cx, |arena, cx| {
+        arena.update(cx, |arena, _cx| {
             arena.center.split(
                 &first_pane,
                 &second_pane,
                 workspace::SplitDirection::Right,
-                cx,
             )
         });
         first_pane.update_in(cx, |pane, window, cx| {

@@ -1,3 +1,4 @@
+mod agent_notification;
 mod arena;
 mod codex_acp_persistence;
 mod codex_acp_resume;
@@ -1597,8 +1598,9 @@ pub struct AgentiumApp {
     _inbox_todos_subscription: Subscription,
     inbox_note_editors: HashMap<u64, Entity<Editor>>,
     inbox_permissions: Vec<InboxPermission>,
-    completion_notifications: Vec<WindowHandle<agent_ui::AgentNotification>>,
+    completion_notifications: Vec<WindowHandle<agent_notification::AgentNotification>>,
     _completion_notification_subscriptions: Vec<Subscription>,
+    _completion_notification_opening: Task<()>,
     /// Tabs seen Completed or Failed on the previous sync, so a finished turn
     /// is recorded once, and not again after a dismiss.
     inbox_finished_items: HashMap<EntityId, FinishKey>,
@@ -2048,6 +2050,7 @@ impl AgentiumApp {
             inbox_permissions: Vec::new(),
             completion_notifications: Vec::new(),
             _completion_notification_subscriptions: Vec::new(),
+            _completion_notification_opening: Task::ready(()),
             inbox_finished_items: HashMap::new(),
             ci_fetch_generations: CiFetchGenerations::default(),
             renaming_task: None,
@@ -3998,7 +4001,7 @@ impl AgentiumApp {
             // program asked for bracketed paste, and `last_content` is
             // refreshed by drawing; a tab that is not drawn (hidden, or the
             // coordinator) would otherwise submit at the first newline.
-            terminal.sync(window, cx);
+            terminal.sync(terminal::MouseInputMode::ReportToTerminal, window, cx);
             if !text.is_empty() {
                 terminal.paste(&text);
             }
@@ -5529,9 +5532,9 @@ impl AgentiumApp {
                 .is_some_and(|arena| self.is_active_tab(&arena, pane, item_id, cx))
     }
 
-    /// The same pop-up Codex ACP tabs show, for terminal agents. Honors the
-    /// agent panel's `notify_when_agent_waiting` setting so one switch
-    /// controls both.
+    /// The completion pop-up for terminal agents; Codex ACP tabs post OS
+    /// notifications through `ConversationView` instead. Honors the agent
+    /// panel's `notify_when_agent_waiting` setting so one switch controls both.
     fn show_completion_notification(
         &mut self,
         completion_id: u64,
@@ -5544,8 +5547,7 @@ impl AgentiumApp {
         use settings::{NotifyWhenAgentWaiting, Settings as _};
 
         let screens = match AgentSettings::get_global(cx).notify_when_agent_waiting {
-            NotifyWhenAgentWaiting::PrimaryScreen => cx.primary_display().into_iter().collect(),
-            NotifyWhenAgentWaiting::AllScreens => cx.displays(),
+            NotifyWhenAgentWaiting::Always => cx.primary_display().into_iter().collect::<Vec<_>>(),
             NotifyWhenAgentWaiting::Never => return,
         };
         // A newer completion replaces the previous pop-up instead of stacking.
@@ -5553,60 +5555,83 @@ impl AgentiumApp {
         let (title, caption) = completion_notification_text(&title, &caption);
         let title = SharedString::from(util::truncate_and_trailoff(title, 120));
         let caption = caption.map(|line| SharedString::from(util::truncate_and_trailoff(line, 120)));
-        for screen in screens {
-            let options = agent_ui::AgentNotification::window_options(screen, cx);
-            let Some(window) = cx
-                .open_window(options, |_window, cx| {
+        let arena_name = SharedString::from(arena_name);
+        let opening_windows = screens
+            .into_iter()
+            .map(|screen| {
+                let options = agent_notification::AgentNotification::window_options(screen, cx);
+                let title = title.clone();
+                let caption = caption.clone();
+                let arena_name = arena_name.clone();
+                cx.open_window(options, move |_window, cx| {
                     cx.new(|_cx| {
-                        agent_ui::AgentNotification::new(
-                            title.clone(),
-                            caption.clone(),
+                        agent_notification::AgentNotification::new(
+                            title,
+                            caption,
                             IconName::ZedAssistant,
-                            Some(arena_name.clone()),
+                            Some(arena_name),
                         )
                     })
                 })
-                .log_err()
-            else {
-                continue;
-            };
-            let Some(pop_up) = window.entity(cx).log_err() else {
-                continue;
-            };
-            self._completion_notification_subscriptions.push(cx.subscribe(
-                &pop_up,
-                move |this, _, event: &agent_ui::AgentNotificationEvent, cx| match event {
-                    agent_ui::AgentNotificationEvent::Accepted => {
-                        this.dismiss_completion_notifications(cx);
-                        let Some(app_window) = cx
-                            .windows()
-                            .into_iter()
-                            .find_map(|window| window.downcast::<AgentiumApp>())
-                        else {
-                            return;
-                        };
-                        cx.activate(true);
-                        // Deferred: this entity is being updated, and the
-                        // window update below leases it again.
-                        cx.defer(move |cx| {
-                            app_window
-                                .update(cx, |this, window, cx| {
-                                    window.activate_window();
-                                    this.open_inbox_completion(completion_id, window, cx);
-                                })
-                                .log_err();
-                        });
-                    }
-                    agent_ui::AgentNotificationEvent::Dismissed => {
-                        this.dismiss_completion_notifications(cx);
-                    }
-                },
-            ));
-            self.completion_notifications.push(window);
-        }
+            })
+            .collect::<Vec<_>>();
+        // Dropped by the next dismissal, which cancels the windows that have not opened yet.
+        self._completion_notification_opening = cx.spawn(async move |this, cx| {
+            for opening_window in opening_windows {
+                let Some(window) = opening_window.await.log_err() else {
+                    continue;
+                };
+                this.update(cx, |this, cx| {
+                    this.track_completion_notification(window, completion_id, cx)
+                })
+                .log_err();
+            }
+        });
+    }
+
+    fn track_completion_notification(
+        &mut self,
+        window: WindowHandle<agent_notification::AgentNotification>,
+        completion_id: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pop_up) = window.entity(cx).log_err() else {
+            return;
+        };
+        self._completion_notification_subscriptions.push(cx.subscribe(
+            &pop_up,
+            move |this, _, event: &agent_notification::AgentNotificationEvent, cx| match event {
+                agent_notification::AgentNotificationEvent::Accepted => {
+                    this.dismiss_completion_notifications(cx);
+                    let Some(app_window) = cx
+                        .windows()
+                        .into_iter()
+                        .find_map(|window| window.downcast::<AgentiumApp>())
+                    else {
+                        return;
+                    };
+                    cx.activate(true);
+                    // Deferred: this entity is being updated, and the
+                    // window update below leases it again.
+                    cx.defer(move |cx| {
+                        app_window
+                            .update(cx, |this, window, cx| {
+                                window.activate_window();
+                                this.open_inbox_completion(completion_id, window, cx);
+                            })
+                            .log_err();
+                    });
+                }
+                agent_notification::AgentNotificationEvent::Dismissed => {
+                    this.dismiss_completion_notifications(cx);
+                }
+            },
+        ));
+        self.completion_notifications.push(window);
     }
 
     fn dismiss_completion_notifications(&mut self, cx: &mut Context<Self>) {
+        self._completion_notification_opening = Task::ready(());
         for window in self.completion_notifications.drain(..) {
             window
                 .update(cx, |_, window, _| window.remove_window())

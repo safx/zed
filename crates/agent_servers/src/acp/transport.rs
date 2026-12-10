@@ -482,7 +482,8 @@ mod tests {
         command.args(["-c", "read -r line"]);
         let mut child = OwnedChild(
             Child::spawn(command, Stdio::piped(), Stdio::piped(), Stdio::piped())
-                .expect("spawn agent"),
+                .expect("spawn agent")
+                .into(),
         );
         let stdin = child.0.stdin.take().expect("take stdin");
         let exit_status = child.exit_status(Some(installation_lease));

@@ -832,7 +832,7 @@ impl Arena {
         new_pane.update(cx, |pane, cx| {
             pane.add_item(item, true, true, None, window, cx);
         });
-        self.center.split(pane, &new_pane, direction, cx);
+        self.center.split(pane, &new_pane, direction);
         new_pane
     }
 
@@ -885,7 +885,7 @@ impl Arena {
                 new_pane.update(cx, |pane, cx| {
                     pane.add_item(terminal_view, true, true, None, window, cx);
                 });
-                this.center.split(&active_pane, &new_pane, direction, cx);
+                this.center.split(&active_pane, &new_pane, direction);
                 if !keep_focus {
                     window.focus(&new_pane.focus_handle(cx), cx);
                 }
@@ -928,7 +928,7 @@ impl Arena {
                 new_pane.update(cx, |pane, cx| {
                     pane.add_item(Box::new(project_diff), true, true, None, window, cx);
                 });
-                this.center.split(&active_pane, &new_pane, direction, cx);
+                this.center.split(&active_pane, &new_pane, direction);
                 if !keep_focus {
                     window.focus(&new_pane.focus_handle(cx), cx);
                 }
@@ -1118,7 +1118,7 @@ impl Arena {
         match event {
             pane::Event::Remove { focus_on_pane } => {
                 let pane_count = self.center.panes().len();
-                self.center.remove(pane, cx).log_err();
+                self.center.remove(pane).log_err();
                 if pane_count > 1 {
                     if let Some(focus_pane) =
                         focus_on_pane.as_ref().or_else(|| self.center.panes().pop())
@@ -1191,7 +1191,7 @@ impl Arena {
                             return;
                         };
                         this.update_in(cx, |this, window, cx| {
-                            this.center.split(&pane, &new_pane, direction, cx);
+                            this.center.split(&pane, &new_pane, direction);
                             window.focus(&new_pane.focus_handle(cx), cx);
                         })
                         .ok();
@@ -1213,7 +1213,7 @@ impl Arena {
                     new_pane.update(cx, |pane, cx| {
                         pane.add_item(item, true, true, None, window, cx);
                     });
-                    self.center.split(pane, &new_pane, direction, cx);
+                    self.center.split(pane, &new_pane, direction);
                     window.focus(&new_pane.focus_handle(cx), cx);
                 }
             },
@@ -1252,7 +1252,7 @@ impl Arena {
             .find_pane_in_direction(&self.active_pane, direction, cx)
             .cloned()
         {
-            self.center.swap(&self.active_pane, &to, cx);
+            self.center.swap(&self.active_pane, &to);
             cx.notify();
         }
     }
@@ -1330,7 +1330,7 @@ impl Arena {
             cx,
         );
         self.center
-            .split(&self.active_pane, &new_pane, SplitDirection::Right, cx);
+            .split(&self.active_pane, &new_pane, SplitDirection::Right);
         new_pane
     }
 
@@ -1371,7 +1371,7 @@ impl Arena {
     fn move_pane_to_border(&mut self, direction: SplitDirection, cx: &mut Context<Self>) {
         if self
             .center
-            .move_to_border(&self.active_pane, direction, cx)
+            .move_to_border(&self.active_pane, direction)
             .log_err()
             .is_some_and(|moved| moved)
         {
@@ -1840,7 +1840,6 @@ pub(crate) fn new_agentium_pane(
             window,
             cx,
         );
-        pane.set_can_navigate(false, cx);
         pane.display_nav_history_buttons(None);
         pane.set_should_display_tab_bar(|_, _| true);
         pane.set_zoom_out_on_close(false);
@@ -1920,7 +1919,7 @@ pub(crate) fn new_agentium_pane(
                             window,
                             cx,
                         );
-                        arena.center.split(&pane_to_split, &new_pane, direction, cx);
+                        arena.center.split(&pane_to_split, &new_pane, direction);
                         cx.notify();
                         new_pane
                     })

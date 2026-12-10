@@ -5999,11 +5999,7 @@ pub(crate) mod tests {
         cx.deactivate_window();
         active_thread(&conversation_view, cx).update_in(cx, |view, window, cx| view.send(window, cx));
         cx.run_until_parked();
-        assert!(
-            !cx.windows()
-                .iter()
-                .any(|window| window.downcast::<AgentNotification>().is_some())
-        );
+        assert!(cx.delivered_system_notifications().is_empty());
     }
 
     #[gpui::test]

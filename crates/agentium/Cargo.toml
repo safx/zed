@@ -54,12 +54,12 @@ language_model.workspace = true
 libc.workspace = true
 reqwest_client.workspace = true
 log.workspace = true
+managed_resources.workspace = true
 markdown.workspace = true
 markdown_preview.workspace = true
 menu.workspace = true
 multi_buffer.workspace = true
 languages = { workspace = true, features = ["load-grammars"] }
-node_runtime.workspace = true
 parking_lot.workspace = true
 paths.workspace = true
 picker.workspace = true

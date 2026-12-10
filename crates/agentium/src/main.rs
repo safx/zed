@@ -3430,16 +3430,18 @@ fn main() {
             languages.set_language_server_download_dir(paths::languages_dir().clone());
             let languages = Arc::new(languages);
             let user_store = cx.new(|cx| client::UserStore::new(client.clone(), cx));
-            let node_runtime = node_runtime::NodeRuntime::unavailable();
+            // `Default` denies every request, so Agentium never downloads Node or other
+            // managed binaries, as `NodeRuntime::unavailable()` did before.
+            let managed_resources = cx.new(|_| managed_resources::ManagedResourceStore::default());
 
             language::disable_wasm_parsers();
-            languages::init(languages.clone(), fs.clone(), node_runtime.clone(), cx);
+            languages::init(languages.clone(), fs.clone(), managed_resources.clone(), cx);
 
             let client_for_window = client.clone();
             let user_store_for_window = user_store.clone();
             let languages_for_window = languages.clone();
             let fs_for_window = fs.clone();
-            let node_runtime_for_window = node_runtime.clone();
+            let managed_resources_for_window = managed_resources.clone();
 
             cx.spawn(async move |cx| {
                 let app_db = db::AppDatabase::new();
@@ -3461,7 +3463,7 @@ fn main() {
                         workspace_store,
                         fs: fs.clone(),
                         build_window_options: |_, _| Default::default(),
-                        node_runtime: node_runtime.clone(),
+                        managed_resources: managed_resources.clone(),
                         session: app_session,
                     });
                     workspace::AppState::set_global(app_state.clone(), cx);
@@ -3624,7 +3626,7 @@ fn main() {
 
                     let worktree_path = initial_workspace_path;
 
-                    let window_handle = cx
+                    let open_window = cx
                         .open_window(
                             WindowOptions {
                                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -3643,7 +3645,7 @@ fn main() {
                             |window, cx| {
                                 let project = project::Project::local(
                                     client_for_window,
-                                    node_runtime_for_window,
+                                    managed_resources_for_window,
                                     user_store_for_window,
                                     languages_for_window,
                                     fs_for_window,
@@ -3675,241 +3677,245 @@ fn main() {
                                     )
                                 })
                             },
-                        )
-                        .log_err();
+                        );
 
-                    cx.activate(true);
+                    cx.spawn(async move |cx| {
+                        let window_handle = open_window.await?;
+                        cx.update(|cx| {
+                            cx.activate(true);
 
-                    if let Some(window_handle) = window_handle {
-                        if let Some(path) = worktree_path {
-                            window_handle
-                                .update(cx, |app, window, cx| {
-                                    app.add_arena_with_path(path, window, cx);
-                                })
-                                .log_err();
-                        }
-                        let (msg_sender, mut msg_receiver) =
-                            futures::channel::mpsc::unbounded::<IpcMessage>();
+                                if let Some(path) = worktree_path {
+                                    window_handle
+                                        .update(cx, |app, window, cx| {
+                                            app.add_arena_with_path(path, window, cx);
+                                        })
+                                        .log_err();
+                                }
+                                let (msg_sender, mut msg_receiver) =
+                                    futures::channel::mpsc::unbounded::<IpcMessage>();
 
-                        start_ipc_listener(socket_path, msg_sender.clone()).log_err();
-                        start_cli_listener(agentium_cli_socket_path(), msg_sender).log_err();
+                                start_ipc_listener(socket_path, msg_sender.clone()).log_err();
+                                start_cli_listener(agentium_cli_socket_path(), msg_sender).log_err();
 
-                        cx.spawn({
-                            async move |cx| {
-                                while let Some(msg) = msg_receiver.next().await {
-                                    match msg {
-                                        IpcMessage::WorkspacePath(path) => {
-                                            window_handle
-                                                .update(cx, |app, window, cx| {
-                                                    app.add_arena_with_path(
-                                                        path, window, cx,
-                                                    );
-                                                    window.activate_window();
-                                                    cx.activate(true);
-                                                })
-                                                .log_err();
-                                        }
-                                        IpcMessage::ClaudeSessionStart {
-                                            session_id,
-                                            ancestor_pids,
-                                        } => {
-                                            window_handle
-                                                .update(cx, |app, _window, cx| {
-                                                    app.register_claude_session(
-                                                        session_id, ancestor_pids, cx,
-                                                    );
-                                                })
-                                                .log_err();
-                                        }
-                                        IpcMessage::ClaudeSessionEnd { session_id } => {
-                                            window_handle
-                                                .update(cx, |app, _window, cx| {
-                                                    app.handle_claude_session_end(
-                                                        &session_id, cx,
-                                                    );
-                                                })
-                                                .log_err();
-                                        }
-                                        IpcMessage::ClaudeStop {
-                                            session_id,
-                                            ancestor_pids,
-                                            title,
-                                        } => {
-                                            let title = if title.is_empty() { None } else { Some(title) };
-                                            window_handle
-                                                .update(cx, |app, _window, cx| {
-                                                    app.mark_claude_session_ready(
-                                                        &session_id, ancestor_pids, title, cx,
-                                                    );
-                                                })
-                                                .log_err();
-                                        }
-                                        IpcMessage::ClaudeNotification {
-                                            session_id,
-                                            ancestor_pids,
-                                            title,
-                                        } => {
-                                            window_handle
-                                                .update(cx, |app, _window, cx| {
-                                                    app.handle_claude_notification(
-                                                        &session_id, ancestor_pids, title, cx,
-                                                    );
-                                                })
-                                                .log_err();
-                                        }
-                                        IpcMessage::ClaudeUserPromptSubmit {
-                                            session_id,
-                                            ancestor_pids,
-                                            prompt,
-                                        } => {
-                                            window_handle
-                                                .update(cx, |app, _window, cx| {
-                                                    app.set_claude_session_prompt(
-                                                        &session_id, ancestor_pids, prompt, cx,
-                                                    );
-                                                })
-                                                .log_err();
-                                        }
-                                        IpcMessage::ClaudePermissionRequest {
-                                            session_id,
-                                            ancestor_pids,
-                                        } => {
-                                            window_handle
-                                                .update(cx, |app, _window, cx| {
-                                                    app.handle_claude_permission_request(
-                                                        &session_id, ancestor_pids, cx,
-                                                    );
-                                                })
-                                                .log_err();
-                                        }
-                                        IpcMessage::ClaudePostToolUse {
-                                            session_id,
-                                            ancestor_pids,
-                                        } => {
-                                            window_handle
-                                                .update(cx, |app, _window, cx| {
-                                                    app.handle_claude_post_tool_use(
-                                                        &session_id, ancestor_pids, cx,
-                                                    );
-                                                })
-                                                .log_err();
-                                        }
-                                        IpcMessage::PaneSplit {
-                                            direction,
-                                            content_type,
-                                            keep_focus,
-                                            command,
-                                        } => {
-                                            window_handle
-                                                .update(cx, |app, window, cx| {
-                                                    app.handle_pane_split(
-                                                        direction,
-                                                        content_type,
-                                                        keep_focus,
-                                                        command,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                })
-                                                .log_err();
-                                        }
-                                        IpcMessage::ClaudeStatusline {
-                                            session_id,
-                                            model,
-                                            has_rate_limits,
-                                            five_hour_used_pct,
-                                            five_hour_resets_at,
-                                            seven_day_used_pct,
-                                            seven_day_resets_at,
-                                        } => {
-                                            window_handle
-                                                .update(cx, |app, _window, cx| {
-                                                    if let (Some(session_id), Some(model)) = (session_id, model) {
-                                                        app.update_claude_model(session_id, model, cx);
-                                                    }
-                                                    if has_rate_limits {
-                                                        app.update_rate_limits(
-                                                            five_hour_used_pct,
-                                                            five_hour_resets_at,
-                                                            seven_day_used_pct,
-                                                            seven_day_resets_at,
-                                                            cx,
-                                                        );
-                                                    }
-                                                })
-                                                .log_err();
-                                        }
-                                        IpcMessage::CliRequest {
-                                            request,
-                                            peer_ancestor_pids,
-                                            reply,
-                                        } => {
-                                            let task = window_handle
-                                                .update(cx, |app, window, cx| {
-                                                    handle_cli_request(
-                                                        app,
-                                                        &request,
-                                                        &peer_ancestor_pids,
-                                                        window,
-                                                        cx,
-                                                    )
-                                                })
-                                                .unwrap_or_else(|error| {
-                                                    Task::ready(serde_json::json!({
-                                                        "ok": false,
-                                                        "error": format!("{error:#}"),
-                                                    }))
-                                                });
-                                            // Must be detached: dropping this future would
-                                            // drop `reply` too, and the connection thread's
-                                            // `recv_timeout` would surface that as "request
-                                            // failed" instead of the real response.
-                                            cx.spawn(async move |_cx| {
-                                                if reply.send(task.await).is_err() {
-                                                    log::warn!(
-                                                        "cli client disconnected before the reply"
-                                                    );
+                                cx.spawn({
+                                    async move |cx| {
+                                        while let Some(msg) = msg_receiver.next().await {
+                                            match msg {
+                                                IpcMessage::WorkspacePath(path) => {
+                                                    window_handle
+                                                        .update(cx, |app, window, cx| {
+                                                            app.add_arena_with_path(
+                                                                path, window, cx,
+                                                            );
+                                                            window.activate_window();
+                                                            cx.activate(true);
+                                                        })
+                                                        .log_err();
                                                 }
-                                            })
-                                            .detach();
-                                        }
-                                        IpcMessage::TaskCommand(command) => {
-                                            window_handle
-                                                .update(cx, |app, _window, cx| {
-                                                    app.handle_task_command(command, cx);
-                                                })
-                                                .log_err();
-                                        }
-                                        IpcMessage::ChangeTheme { name } => {
-                                            window_handle
-                                                .update(cx, |_app, _window, cx| {
-                                                    settings::SettingsStore::update_global(
-                                                        cx,
-                                                        |store, cx| {
-                                                            let mut settings = store
-                                                                .raw_user_settings()
-                                                                .cloned()
-                                                                .unwrap_or_default();
-                                                            settings.content.theme.theme =
-                                                                Some(ThemeSelection::Static(
-                                                                    ThemeName(name.into()),
-                                                                ));
-                                                            if let Ok(json) =
-                                                                serde_json::to_string(&settings)
-                                                            {
-                                                                _ = store.set_user_settings(&json, cx);
+                                                IpcMessage::ClaudeSessionStart {
+                                                    session_id,
+                                                    ancestor_pids,
+                                                } => {
+                                                    window_handle
+                                                        .update(cx, |app, _window, cx| {
+                                                            app.register_claude_session(
+                                                                session_id, ancestor_pids, cx,
+                                                            );
+                                                        })
+                                                        .log_err();
+                                                }
+                                                IpcMessage::ClaudeSessionEnd { session_id } => {
+                                                    window_handle
+                                                        .update(cx, |app, _window, cx| {
+                                                            app.handle_claude_session_end(
+                                                                &session_id, cx,
+                                                            );
+                                                        })
+                                                        .log_err();
+                                                }
+                                                IpcMessage::ClaudeStop {
+                                                    session_id,
+                                                    ancestor_pids,
+                                                    title,
+                                                } => {
+                                                    let title = if title.is_empty() { None } else { Some(title) };
+                                                    window_handle
+                                                        .update(cx, |app, _window, cx| {
+                                                            app.mark_claude_session_ready(
+                                                                &session_id, ancestor_pids, title, cx,
+                                                            );
+                                                        })
+                                                        .log_err();
+                                                }
+                                                IpcMessage::ClaudeNotification {
+                                                    session_id,
+                                                    ancestor_pids,
+                                                    title,
+                                                } => {
+                                                    window_handle
+                                                        .update(cx, |app, _window, cx| {
+                                                            app.handle_claude_notification(
+                                                                &session_id, ancestor_pids, title, cx,
+                                                            );
+                                                        })
+                                                        .log_err();
+                                                }
+                                                IpcMessage::ClaudeUserPromptSubmit {
+                                                    session_id,
+                                                    ancestor_pids,
+                                                    prompt,
+                                                } => {
+                                                    window_handle
+                                                        .update(cx, |app, _window, cx| {
+                                                            app.set_claude_session_prompt(
+                                                                &session_id, ancestor_pids, prompt, cx,
+                                                            );
+                                                        })
+                                                        .log_err();
+                                                }
+                                                IpcMessage::ClaudePermissionRequest {
+                                                    session_id,
+                                                    ancestor_pids,
+                                                } => {
+                                                    window_handle
+                                                        .update(cx, |app, _window, cx| {
+                                                            app.handle_claude_permission_request(
+                                                                &session_id, ancestor_pids, cx,
+                                                            );
+                                                        })
+                                                        .log_err();
+                                                }
+                                                IpcMessage::ClaudePostToolUse {
+                                                    session_id,
+                                                    ancestor_pids,
+                                                } => {
+                                                    window_handle
+                                                        .update(cx, |app, _window, cx| {
+                                                            app.handle_claude_post_tool_use(
+                                                                &session_id, ancestor_pids, cx,
+                                                            );
+                                                        })
+                                                        .log_err();
+                                                }
+                                                IpcMessage::PaneSplit {
+                                                    direction,
+                                                    content_type,
+                                                    keep_focus,
+                                                    command,
+                                                } => {
+                                                    window_handle
+                                                        .update(cx, |app, window, cx| {
+                                                            app.handle_pane_split(
+                                                                direction,
+                                                                content_type,
+                                                                keep_focus,
+                                                                command,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        })
+                                                        .log_err();
+                                                }
+                                                IpcMessage::ClaudeStatusline {
+                                                    session_id,
+                                                    model,
+                                                    has_rate_limits,
+                                                    five_hour_used_pct,
+                                                    five_hour_resets_at,
+                                                    seven_day_used_pct,
+                                                    seven_day_resets_at,
+                                                } => {
+                                                    window_handle
+                                                        .update(cx, |app, _window, cx| {
+                                                            if let (Some(session_id), Some(model)) = (session_id, model) {
+                                                                app.update_claude_model(session_id, model, cx);
                                                             }
-                                                        },
-                                                    );
-                                                })
-                                                .log_err();
+                                                            if has_rate_limits {
+                                                                app.update_rate_limits(
+                                                                    five_hour_used_pct,
+                                                                    five_hour_resets_at,
+                                                                    seven_day_used_pct,
+                                                                    seven_day_resets_at,
+                                                                    cx,
+                                                                );
+                                                            }
+                                                        })
+                                                        .log_err();
+                                                }
+                                                IpcMessage::CliRequest {
+                                                    request,
+                                                    peer_ancestor_pids,
+                                                    reply,
+                                                } => {
+                                                    let task = window_handle
+                                                        .update(cx, |app, window, cx| {
+                                                            handle_cli_request(
+                                                                app,
+                                                                &request,
+                                                                &peer_ancestor_pids,
+                                                                window,
+                                                                cx,
+                                                            )
+                                                        })
+                                                        .unwrap_or_else(|error| {
+                                                            Task::ready(serde_json::json!({
+                                                                "ok": false,
+                                                                "error": format!("{error:#}"),
+                                                            }))
+                                                        });
+                                                    // Must be detached: dropping this future would
+                                                    // drop `reply` too, and the connection thread's
+                                                    // `recv_timeout` would surface that as "request
+                                                    // failed" instead of the real response.
+                                                    cx.spawn(async move |_cx| {
+                                                        if reply.send(task.await).is_err() {
+                                                            log::warn!(
+                                                                "cli client disconnected before the reply"
+                                                            );
+                                                        }
+                                                    })
+                                                    .detach();
+                                                }
+                                                IpcMessage::TaskCommand(command) => {
+                                                    window_handle
+                                                        .update(cx, |app, _window, cx| {
+                                                            app.handle_task_command(command, cx);
+                                                        })
+                                                        .log_err();
+                                                }
+                                                IpcMessage::ChangeTheme { name } => {
+                                                    window_handle
+                                                        .update(cx, |_app, _window, cx| {
+                                                            settings::SettingsStore::update_global(
+                                                                cx,
+                                                                |store, cx| {
+                                                                    let mut settings = store
+                                                                        .raw_user_settings()
+                                                                        .cloned()
+                                                                        .unwrap_or_default();
+                                                                    settings.content.theme.theme =
+                                                                        Some(ThemeSelection::Static(
+                                                                            ThemeName(name.into()),
+                                                                        ));
+                                                                    if let Ok(json) =
+                                                                        serde_json::to_string(&settings)
+                                                                    {
+                                                                        _ = store.set_user_settings(&json, cx);
+                                                                    }
+                                                                },
+                                                            );
+                                                        })
+                                                        .log_err();
+                                                }
+                                            }
                                         }
                                     }
-                                }
-                            }
-                        })
-                        .detach();
-                    }
+                                })
+                                .detach();
+                        });
+                        anyhow::Ok(())
+                    })
+                    .detach_and_log_err(cx);
                 });
             })
             .detach();
