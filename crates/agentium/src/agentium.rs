@@ -36,6 +36,7 @@ use sysinfo::{ProcessRefreshKind, System, UpdateKind};
 use editor::{Editor, EditorEvent};
 use fuzzy::{StringMatch, StringMatchCandidate};
 use gpui::{prelude::*, *};
+use markdown::{Markdown, MarkdownElement, MarkdownStyle};
 use picker::{
     Picker, PickerDelegate,
     highlighted_match_with_paths::{HighlightedMatch, HighlightedMatchWithPaths},
@@ -1134,6 +1135,8 @@ struct InboxTodoRow {
 struct InboxQuestionRow {
     id: u64,
     is_active: bool,
+    /// The asking tab is open, so the question's number opens it.
+    has_tab: bool,
     arena_name: String,
     resume_hint: Option<String>,
     question: String,
@@ -1142,6 +1145,61 @@ struct InboxQuestionRow {
     recommended: Option<usize>,
     assumed: bool,
     error: Option<String>,
+}
+
+/// Which text of an open question a [`Markdown`] in
+/// [`AgentiumApp::inbox_question_texts`] holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum QuestionText {
+    Title,
+    Context,
+    OptionLabel(usize),
+    OptionDescription(usize),
+}
+
+/// A [`MarkdownElement`] does not inherit the surrounding div's text style,
+/// so each kind of question text carries its own.
+struct QuestionTextStyles {
+    title: MarkdownStyle,
+    context: MarkdownStyle,
+    option_label: MarkdownStyle,
+    option_description: MarkdownStyle,
+    /// Lets the number beside the title center on its first line.
+    title_line_height: Pixels,
+}
+
+impl QuestionTextStyles {
+    fn new(window: &Window, cx: &App) -> Self {
+        let style = |refinement| inbox_todo_view::selectable_text_style(refinement, window, cx);
+        let size = |rems_size: f32| TextStyleRefinement {
+            font_size: Some(rems(rems_size).into()),
+            ..Default::default()
+        };
+        let title = style(TextStyleRefinement {
+            font_weight: Some(FontWeight::SEMIBOLD),
+            ..size(0.875)
+        });
+        let title_line_height = title.base_text_style.line_height_in_pixels(window.rem_size());
+        Self {
+            title,
+            context: style(size(0.75)),
+            option_label: style(size(0.875)),
+            option_description: style(TextStyleRefinement {
+                color: Some(cx.theme().colors().text_muted),
+                ..size(0.75)
+            }),
+            title_line_height,
+        }
+    }
+
+    fn for_part(&self, part: QuestionText) -> &MarkdownStyle {
+        match part {
+            QuestionText::Title => &self.title,
+            QuestionText::Context => &self.context,
+            QuestionText::OptionLabel(_) => &self.option_label,
+            QuestionText::OptionDescription(_) => &self.option_description,
+        }
+    }
 }
 
 /// The agent a question came from, for the Asked by line closing it.
@@ -1597,6 +1655,9 @@ pub struct AgentiumApp {
     todo_session_errors: HashMap<u64, String>,
     _inbox_todos_subscription: Subscription,
     inbox_note_editors: HashMap<u64, Entity<Editor>>,
+    /// Open questions' texts, kept across renders because the user's text
+    /// selection lives in the entity.
+    inbox_question_texts: HashMap<(u64, QuestionText), Entity<Markdown>>,
     inbox_permissions: Vec<InboxPermission>,
     completion_notifications: Vec<WindowHandle<agent_notification::AgentNotification>>,
     _completion_notification_subscriptions: Vec<Subscription>,
@@ -2047,6 +2108,7 @@ impl AgentiumApp {
             todo_session_errors: HashMap::new(),
             _inbox_todos_subscription: inbox_todos_subscription,
             inbox_note_editors: HashMap::new(),
+            inbox_question_texts: HashMap::new(),
             inbox_permissions: Vec::new(),
             completion_notifications: Vec::new(),
             _completion_notification_subscriptions: Vec::new(),
@@ -5860,6 +5922,57 @@ impl AgentiumApp {
                     editor
                 });
         }
+    }
+
+    /// Keeps one [`Markdown`] per shown text of each open question. Created
+    /// here rather than while rendering: the Agent activity popover renders
+    /// questions through `&self`.
+    fn sync_inbox_question_texts(&mut self, cx: &mut Context<Self>) {
+        let mut wanted: HashMap<(u64, QuestionText), SharedString> = HashMap::new();
+        for question in self.inbox_questions.iter().filter(|question| question.resolution.is_none()) {
+            wanted.insert((question.id, QuestionText::Title), question.question.clone().into());
+            if let Some(context) = &question.context {
+                wanted.insert((question.id, QuestionText::Context), context.clone().into());
+            }
+            for (index, option) in question.options.iter().enumerate() {
+                wanted.insert((question.id, QuestionText::OptionLabel(index)), option.label.clone().into());
+                if let Some(description) = &option.description {
+                    wanted.insert(
+                        (question.id, QuestionText::OptionDescription(index)),
+                        description.clone().into(),
+                    );
+                }
+            }
+        }
+        self.inbox_question_texts.retain(|key, _| wanted.contains_key(key));
+        for (key, source) in wanted {
+            match self.inbox_question_texts.get(&key) {
+                Some(markdown) => markdown.update(cx, |markdown, cx| markdown.reset(source, cx)),
+                None => {
+                    let markdown = cx.new(|cx| Markdown::new_text(source, cx));
+                    self.inbox_question_texts.insert(key, markdown);
+                }
+            }
+        }
+    }
+
+    fn render_question_text(&self, question_id: u64, part: QuestionText, style: &MarkdownStyle) -> Option<AnyElement> {
+        let markdown = self.inbox_question_texts.get(&(question_id, part))?;
+        Some(
+            div()
+                .min_w_0()
+                .child(MarkdownElement::new(markdown.clone(), style.clone()))
+                .into_any_element(),
+        )
+    }
+
+    /// A drag that selects an option's text ends in a click on the option,
+    /// which must not change the chosen option.
+    fn question_option_has_selection(&self, question_id: u64, option_index: usize, cx: &App) -> bool {
+        [QuestionText::OptionLabel(option_index), QuestionText::OptionDescription(option_index)]
+            .into_iter()
+            .filter_map(|part| self.inbox_question_texts.get(&(question_id, part)))
+            .any(|markdown| markdown.read(cx).has_selection())
     }
 
     fn focused_inbox_note(&self, window: &Window, cx: &App) -> Option<u64> {
@@ -9904,6 +10017,7 @@ impl AgentiumApp {
                         question_askers,
                         overview,
                         &overview_entity,
+                        window,
                         cx,
                     ))
                     .into_any_element(),
@@ -10173,8 +10287,10 @@ impl AgentiumApp {
         mut askers: HashMap<u64, QuestionAsker>,
         overview: &task_overview::TaskOverview,
         overview_entity: &Entity<task_overview::TaskOverview>,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
+        let styles = QuestionTextStyles::new(window, cx);
         let mut pending: Vec<_> = self
             .collect_inbox_entries(cx)
             .questions
@@ -10197,7 +10313,7 @@ impl AgentiumApp {
         let mut elements = Vec::new();
         for row in pending {
             let asked_by = self.question_asker(row.id, &mut askers);
-            elements.push(self.render_inbox_question(row, asked_by, cx));
+            elements.push(self.render_inbox_question(row, asked_by, Some(&styles), cx));
         }
         if answered.is_empty() {
             return elements;
@@ -10240,7 +10356,7 @@ impl AgentiumApp {
                         div()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(question),
+                            .child(format!("#{question_id} {question}")),
                     )
                     .child(div().text_sm().child(resolution))
                     .children(asker_line)
@@ -11031,6 +11147,7 @@ impl AgentiumApp {
                 is_active: question.live_tab().is_some_and(|(arena, pane, item)| {
                     self.is_active_tab(&arena, &pane, item.item_id(), cx)
                 }),
+                has_tab: question.live_tab().is_some(),
                 arena_name: question.arena_name.clone(),
                 resume_hint,
                 question: question.question.clone(),
@@ -11316,7 +11433,7 @@ impl AgentiumApp {
             .map(|row| {
                 div()
                     .mx_1()
-                    .child(self.render_inbox_question(row, None, cx))
+                    .child(self.render_inbox_question(row, None, None, cx))
                     .into_any_element()
             })
             .collect::<Vec<_>>();
@@ -11529,11 +11646,21 @@ impl AgentiumApp {
         &self,
         row: InboxQuestionRow,
         asked_by: Option<QuestionAsker>,
+        // `None` shows plain text. The Agent activity popover passes it: a
+        // question it shows may be in Task Overview too, and two elements of
+        // one Markdown entity would both move its selection.
+        styles: Option<&QuestionTextStyles>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let colors = cx.theme().colors().clone();
         let status_colors = cx.theme().status().clone();
         let question_id = row.id;
+        let selectable = styles.is_some();
+        let text = |part: QuestionText, plain: Div, source: String| {
+            styles
+                .and_then(|styles| self.render_question_text(question_id, part, styles.for_part(part)))
+                .unwrap_or_else(|| plain.min_w_0().child(source).into_any_element())
+        };
         let has_options = !row.options.is_empty();
         let selected = self.inbox_questions.iter().find(|question| question.id == question_id).and_then(|question| question.selected_option);
         let has_note = self.inbox_note_editors.get(&question_id).is_some_and(|editor| !editor.read(cx).text(cx).trim().is_empty());
@@ -11564,13 +11691,15 @@ impl AgentiumApp {
                             .text_sm()
                             .child(
                                 div()
+                                    .flex_none()
                                     .text_color(colors.text_muted)
                                     .child(format!("{}.", option_index + 1)),
                             )
-                            .child(label)
+                            .child(text(QuestionText::OptionLabel(option_index), div(), label))
                             .when(is_recommended, |d| {
                                 d.child(
                                     div()
+                                        .flex_none()
                                         .text_xs()
                                         .text_color(inbox_decision_color())
                                         .child(if row.assumed {
@@ -11582,14 +11711,16 @@ impl AgentiumApp {
                             }),
                     )
                     .when_some(description, |d, description| {
-                        d.child(
-                            div()
-                                .text_xs()
-                                .text_color(colors.text_muted)
-                                .child(description),
-                        )
+                        d.child(text(
+                            QuestionText::OptionDescription(option_index),
+                            div().text_xs().text_color(colors.text_muted),
+                            description,
+                        ))
                     })
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if selectable && this.question_option_has_selection(question_id, option_index, cx) {
+                            return;
+                        }
                         if let Some(question) = this.inbox_questions.iter_mut().find(|question| question.id == question_id) {
                             question.selected_option = Some(option_index);
                         }
@@ -11615,19 +11746,38 @@ impl AgentiumApp {
                 h_flex()
                     .gap_2()
                     .items_start()
+                    .child({
+                        // The number, not the title, opens the asking tab:
+                        // a click on the title would also end every drag
+                        // that selects it.
+                        let number = h_flex()
+                            .id(SharedString::from(format!("inbox-question-{question_id}")))
+                            .flex_none()
+                            .when_some(styles, |d, styles| d.h(styles.title_line_height))
+                            .text_xs()
+                            .text_color(colors.text_muted)
+                            .child(format!("#{question_id}"));
+                        if row.has_tab {
+                            number
+                                .cursor_pointer()
+                                .hover(|d| d.text_color(colors.text_accent))
+                                .tooltip(Tooltip::text("Open the asking tab"))
+                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    this.open_inbox_question(question_id, window, cx);
+                                }))
+                        } else {
+                            number
+                        }
+                    })
                     .child(
                         div()
-                            .id(SharedString::from(format!("inbox-question-{question_id}")))
                             .flex_1()
                             .min_w_0()
-                            .cursor_pointer()
-                            .hover(|d| d.text_color(colors.text_accent))
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(row.question)
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                this.open_inbox_question(question_id, window, cx);
-                            })),
+                            .child(text(
+                                QuestionText::Title,
+                                div().text_sm().font_weight(FontWeight::SEMIBOLD),
+                                row.question,
+                            )),
                     )
                     .child(
                         Button::new(
@@ -11683,7 +11833,7 @@ impl AgentiumApp {
                     .child(row.arena_name),
             )
             .when_some(row.context, |d, context| {
-                d.child(div().text_xs().child(context))
+                d.child(text(QuestionText::Context, div().text_xs(), context))
             })
             .children(option_buttons)
             .when_some(self.inbox_note_editors.get(&question_id).cloned(), |d, editor| {
@@ -12540,6 +12690,7 @@ impl Render for AgentiumApp {
         self.bind_inbox_tabs(window, cx);
         self.drop_stale_inbox_permissions();
         self.sync_inbox_note_editors(window, cx);
+        self.sync_inbox_question_texts(cx);
         self.sync_inbox_completions(cx);
 
         div()

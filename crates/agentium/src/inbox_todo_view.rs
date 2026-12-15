@@ -2351,31 +2351,39 @@ struct TextStyles {
     detail_fold_height: Pixels,
 }
 
+/// The style of selectable plain text in Task Overview cards.
+pub(crate) fn selectable_text_style(
+    refinement: TextStyleRefinement,
+    window: &Window,
+    cx: &App,
+) -> MarkdownStyle {
+    let colors = cx.theme().colors();
+    let mut text_style = window.text_style();
+    text_style.refine(&refinement);
+    // Text runs carry no size: lines are sized by the container.
+    let mut container_style = StyleRefinement::default();
+    container_style.text.font_size = refinement.font_size;
+    MarkdownStyle {
+        base_text_style: text_style,
+        container_style,
+        selection_background_color: colors.element_selection_background,
+        link: TextStyleRefinement {
+            color: Some(colors.text_accent),
+            underline: Some(UnderlineStyle {
+                color: Some(colors.text_accent.opacity(0.5)),
+                thickness: px(1.),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
 impl TextStyles {
     fn new(window: &Window, cx: &App) -> Self {
         let colors = cx.theme().colors();
-        let style = |refinement: TextStyleRefinement| {
-            let mut text_style = window.text_style();
-            text_style.refine(&refinement);
-            // Text runs carry no size: lines are sized by the container.
-            let mut container_style = StyleRefinement::default();
-            container_style.text.font_size = refinement.font_size;
-            MarkdownStyle {
-                base_text_style: text_style,
-                container_style,
-                selection_background_color: colors.element_selection_background,
-                link: TextStyleRefinement {
-                    color: Some(colors.text_accent),
-                    underline: Some(UnderlineStyle {
-                        color: Some(colors.text_accent.opacity(0.5)),
-                        thickness: px(1.),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                },
-                ..Default::default()
-            }
-        };
+        let style = |refinement| selectable_text_style(refinement, window, cx);
         let small = || TextStyleRefinement {
             font_size: Some(rems(0.875).into()),
             ..Default::default()
