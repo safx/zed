@@ -5,9 +5,11 @@ use acp_thread::{AcpThread, AcpThreadEvent, AgentConnection, ThreadStatus};
 use agent_client_protocol::v2::schema as acp_v2;
 use agent_servers::{AcpConnection, AcpLaunchOptions, AgentServer, AgentServerDelegate, CODEX_ID};
 use agent_ui::{
-    Agent, AgentConnectionStore, AgentThreadSource, ConversationView, ExternalMessageReadiness,
+    Agent, AgentConnectionStore, AgentThreadSource, ConversationView,
     RootThreadUpdated,
 };
+#[cfg(test)]
+use agent_ui::ExternalMessageReadiness;
 use anyhow::{Context as _, Result};
 use editor::{Editor, EditorEvent, actions::SelectAll};
 use collections::{HashMap, HashSet};
@@ -116,30 +118,6 @@ fn current_model_name(options: Vec<acp_v2::SessionConfigOption>) -> Option<Strin
         };
         options.into_iter().find(|model| model.value == select.current_value)
             .map(|model| model.name)
-    })
-}
-
-fn coordinator_model_option(
-    options: Vec<acp_v2::SessionConfigOption>,
-) -> Option<(acp_v2::SessionConfigId, acp_v2::SessionConfigValueId)> {
-    options.into_iter().find_map(|option| {
-        if option.category != Some(acp_v2::SessionConfigOptionCategory::Model) {
-            return None;
-        }
-        let acp_v2::SessionConfigKind::Select(select) = option.kind else {
-            return None;
-        };
-        let options: Vec<_> = match select.options {
-            acp_v2::SessionConfigSelectOptions::Ungrouped(options) => options,
-            acp_v2::SessionConfigSelectOptions::Grouped(groups) => {
-                groups.into_iter().flat_map(|group| group.options).collect()
-            }
-            _ => return None,
-        };
-        options
-            .into_iter()
-            .find(|model| model.name.to_lowercase().contains("luna"))
-            .map(|model| (option.config_id, model.value))
     })
 }
 
@@ -339,6 +317,7 @@ impl CodexAcpView {
         self.conversation.entity_id()
     }
 
+    #[cfg(test)]
     pub(crate) fn suppress_completion_notifications(&mut self, cx: &mut Context<Self>) {
         self.conversation.update(cx, |conversation, _| {
             conversation.set_completion_notifications_enabled(false);
@@ -364,30 +343,6 @@ impl CodexAcpView {
         let thread = thread.read(cx);
         let configuration = thread.connection().session_config_options(thread.session_id(), cx)?;
         current_model_name(configuration.config_options())
-    }
-
-    pub(crate) fn select_coordinator_model(
-        &mut self,
-        cx: &mut Context<Self>,
-    ) -> Option<Task<Result<()>>> {
-        let thread = self.conversation.read(cx).root_thread(cx)?;
-        let thread = thread.read(cx);
-        let Some(configuration) = thread
-            .connection()
-            .session_config_options(thread.session_id(), cx)
-        else {
-            return Some(Task::ready(Err(anyhow::anyhow!(
-                "This Codex connection does not expose model selection"
-            ))));
-        };
-        let selection = coordinator_model_option(configuration.config_options());
-        let Some((id, value)) = selection else {
-            return Some(Task::ready(Err(anyhow::anyhow!(
-                "Luna is not available in this account's Codex model list"
-            ))));
-        };
-        let task = configuration.set_config_option(id, acp_v2::SessionConfigOptionValue::id(value), cx);
-        Some(cx.spawn(async move |_, _| task.await.map(|_| ())))
     }
 
     pub(crate) fn overview_turn(&self, cx: &App) -> Option<(String, String)> {
@@ -471,6 +426,7 @@ impl CodexAcpView {
 
     /// Whether `send_message` would go through now, should wait, or cannot
     /// succeed until someone looks at the tab.
+    #[cfg(test)]
     pub(crate) fn external_message_readiness(&self, cx: &App) -> ExternalMessageReadiness {
         match self.state {
             CodexAcpState::Error => ExternalMessageReadiness::Fatal(
@@ -1037,33 +993,6 @@ mod tests {
         let mode = model.category(super::acp_v2::SessionConfigOptionCategory::Mode);
         assert_eq!(super::current_model_name(vec![mode]), None);
         assert_eq!(super::current_model_name(vec![]), None);
-    }
-
-    #[test]
-    fn coordinator_selects_luna_from_model_options_only() {
-        let mode = super::acp_v2::SessionConfigOption::select(
-            "mode",
-            "Mode",
-            "other",
-            vec![super::acp_v2::SessionConfigSelectOption::new(
-                "wrong", "Luna",
-            )],
-        )
-        .category(super::acp_v2::SessionConfigOptionCategory::Mode);
-        let model = super::acp_v2::SessionConfigOption::select(
-            "model",
-            "Model",
-            "other",
-            vec![
-                super::acp_v2::SessionConfigSelectOption::new("other", "Other model"),
-                super::acp_v2::SessionConfigSelectOption::new("luna-id", "GPT-6 Luna"),
-            ],
-        )
-        .category(super::acp_v2::SessionConfigOptionCategory::Model);
-        assert!(super::coordinator_model_option(vec![mode.clone()]).is_none());
-        let (id, value) = super::coordinator_model_option(vec![mode, model]).expect("Luna selection");
-        assert_eq!(id.0.as_ref(), "model");
-        assert_eq!(value.0.as_ref(), "luna-id");
     }
 
     use super::*;
@@ -1795,7 +1724,7 @@ mod tests {
             view.suppress_completion_notifications(cx);
         });
         thread
-            .update(cx, |thread, cx| thread.send_raw("Summarize this batch", cx))
+            .update(cx, |thread, cx| thread.send_raw("Review this batch", cx))
             .await
             .expect("send coordinator request");
         cx.run_until_parked();

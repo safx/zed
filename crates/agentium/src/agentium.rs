@@ -10,6 +10,7 @@ mod git_status_view;
 mod inbox_todo_view;
 mod task_overview;
 mod task_coordinator;
+mod task_plan;
 pub mod questionnaire_view;
 mod review_view;
 mod svg_view;
@@ -131,15 +132,6 @@ pub fn init_acp_host(cx: &mut App) {
                 return false;
             };
             let application = application.read(cx);
-            if let Some((task_id, view)) =
-                application.coordinator_for_conversation(conversation_id, cx)
-            {
-                return !application.overview_collapsed(cx)
-                    && application.overview.read(cx).scope
-                        == Some(task_overview::OverviewScope::Task(task_id))
-                    && application.coordinator_tab_open.contains(&task_id)
-                    && view.focus_handle(cx).contains_focused(window, cx);
-            }
             application.active_arena().is_some_and(|arena| {
                 arena.read(cx).center.panes().iter().any(|pane| {
                     pane.read(cx)
@@ -157,15 +149,6 @@ pub fn init_acp_host(cx: &mut App) {
                 return;
             };
             application.update(cx, |application, cx| {
-                if let Some((task_id, view)) =
-                    application.coordinator_for_conversation(conversation_id, cx)
-                {
-                    application.select_task(task_id, window, cx);
-                    application.set_overview_collapsed(false, cx);
-                    application.coordinator_tab_open.insert(task_id);
-                    window.focus(&view.focus_handle(cx), cx);
-                    return;
-                }
                 let target =
                     application
                         .arenas
@@ -212,26 +195,8 @@ pub fn init_acp_host(cx: &mut App) {
                     })
                     .then(|| (arena.clone(), arena.read(cx).working_directory.clone()))
             });
-            // A coordinator is in no arena: its login terminal opens in the
-            // active one, running where the coordinator runs.
-            let host = match host {
-                Some(host) => host,
-                None if application
-                    .coordinator_for_conversation(conversation_id, cx)
-                    .is_some() =>
-                {
-                    let Some(arena) = application.active_arena().cloned() else {
-                        return Task::ready(Err(anyhow::anyhow!(
-                            "Open an arena, then retry the Codex login"
-                        )));
-                    };
-                    (arena, Some(task_coordinator::coordinator_directory()))
-                }
-                None => {
-                    return Task::ready(Err(anyhow::anyhow!(
-                        "The Codex (ACP) tab is no longer open"
-                    )));
-                }
+            let Some(host) = host else {
+                return Task::ready(Err(anyhow::anyhow!("The Codex (ACP) tab is no longer open")));
             };
             let (arena, cwd) = host;
             login.cwd = cwd;
@@ -486,8 +451,7 @@ impl PeerAncestry {
 /// Who sent a CLI request, identified from the peer ancestry.
 #[derive(Debug, PartialEq)]
 pub enum CliCaller {
-    /// `claude_session` is the coordinator's own Claude session, `None` for
-    /// a Codex coordinator, which runs no Claude hooks.
+    /// Missing session metadata must never authorize a hook.
     Coordinator {
         task: Uuid,
         claude_session: Option<String>,
@@ -496,9 +460,8 @@ pub enum CliCaller {
     Unknown,
 }
 
-/// Whether a Task Coordinator may make `request`. A coordinator files and
-/// summarizes; it reaches other agents only through `hub answer`, so every
-/// request that writes to a tab, opens one, or closes items is refused. Its
+/// A coordinator may suggest plan changes, but sends messages only through
+/// `hub answer`. It cannot write to tabs, open them or close items. Its
 /// own Claude hooks report through the same socket and are let through only
 /// for its own session, so they cannot overwrite another session's state.
 pub fn coordinator_request_check(
@@ -507,7 +470,7 @@ pub fn coordinator_request_check(
 ) -> anyhow::Result<()> {
     let request_type = request["type"].as_str().unwrap_or_default();
     match request_type {
-        "coordinator_summary" | "hub_answer" | "hub_ack" | "todo_add" | "todo_assign"
+        "plan_list" | "plan_propose" | "hub_answer" | "hub_ack" | "todo_add" | "todo_assign"
         | "todo_list" | "todo_sort" | "task_info" | "task_list" | "tab_list" | "tab_self" => Ok(()),
         "coordinator_claude_turn" | "permission_request" => {
             anyhow::ensure!(
@@ -689,10 +652,6 @@ struct SessionCard {
     /// The tab runs a task's coordinator session.
     coordinator: bool,
     model: Option<String>,
-    request: String,
-    request_summary: Option<String>,
-    response: String,
-    response_summary: Option<String>,
 }
 
 /// The tab a `todo` CLI command was run from.
@@ -1528,6 +1487,7 @@ struct BoardCache {
 }
 
 pub struct AgentiumApp {
+    plans: task_plan::Plans,
     coordinators: Entity<task_coordinator::Store>,
     coordinator_runtime: HashMap<Uuid, task_coordinator::Runtime>,
     /// Tasks whose overview shows the Coordinator tab instead of the
@@ -1696,12 +1656,16 @@ impl AgentiumApp {
         let coordinator_subscription = cx.observe(&coordinators, |_, _, cx| cx.notify());
         let coordinator_quit_subscription = cx.on_app_quit(|this, cx| {
             this.snapshot_all_coordinators(cx);
+            let plans = this.plans.writer.last();
             let pending = this.coordinators.update(cx, |store, _| store.finish());
             async move {
                 if let Some(pending) = pending
                     && let Err(error) = pending.await
                 {
                     log::error!("Coordinator state was not saved before quitting: {error}");
+                }
+                if let Some(plans) = plans && let Err(error) = plans.await {
+                    log::error!("Plans were not saved before quitting: {error}");
                 }
             }
         });
@@ -1991,7 +1955,10 @@ impl AgentiumApp {
         // Lists written by earlier versions take fresh ids from the shared
         // Inbox counter while they are migrated to items.
         // Applied before the To do list loads, whose migration also takes ids.
-        let acked_floor = coordinators.read(cx).max_acked_inbox_id().saturating_add(1);
+        // A link to an expired To do must not later point to an unrelated item.
+        let plans = task_plan::Plans::load(paths::data_dir().join("plans.json"));
+        let acked_floor = coordinators.read(cx).max_acked_inbox_id()
+            .max(plans.max_link_id()).saturating_add(1);
         let mut next_inbox_question_id =
             next_inbox_id(&inbox_questions, &inbox_completions, None, acked_floor);
         let inbox_todos = cx.new(|cx| {
@@ -2025,6 +1992,7 @@ impl AgentiumApp {
             cx.new(|cx| task_overview::TaskOverview::new(app, cx))
         };
         let mut this = Self {
+            plans,
             coordinators,
             coordinator_runtime: HashMap::new(),
             coordinator_tab_open: HashSet::new(),
@@ -2349,6 +2317,7 @@ impl AgentiumApp {
         self.overview.update(cx, |overview, cx| {
             if overview.scope != scope {
                 overview.scope = scope;
+                overview.plans = Default::default();
                 cx.notify();
             }
         });
@@ -3915,12 +3884,8 @@ impl AgentiumApp {
     /// a request's own `ancestor_pids` is whatever the client claims.
     pub fn cli_caller(&self, peer: &PeerAncestry, cx: &App) -> CliCaller {
         if let Some((task, _)) = self.coordinator_for_ancestors(&peer.0, cx) {
-            let claude_session = self.coordinators.read(cx).get(task).and_then(|coordinator| {
-                coordinator
-                    .provider
-                    .claude_model()
-                    .map(|_| coordinator.claude_session.clone())
-            });
+            let claude_session = self.coordinators.read(cx).get(task)
+                .map(|coordinator| coordinator.claude_session.clone());
             return CliCaller::Coordinator {
                 task,
                 claude_session,
@@ -4377,8 +4342,8 @@ impl AgentiumApp {
         }
     }
 
-    /// The agent behind a summary job's owner (`claude:<session>` /
-    /// `codex:<id>`), so the hub can tell whose turn a summary is.
+    /// The agent behind a turn's owner (`claude:<session>` /
+    /// `codex:<id>`), so the hub can tell whose turn it is.
     pub(crate) fn hub_agent_for_owner(&self, owner: &str, cx: &App) -> serde_json::Value {
         let asker = match owner.split_once(':') {
             Some(("claude", session_id)) => Some(InboxAsker::ClaudeSession {
@@ -4536,7 +4501,7 @@ impl AgentiumApp {
         let caller = self.todo_caller(peer_ancestor_pids, cx)?;
         anyhow::ensure!(
             caller.coordinator_task.is_none(),
-            "the Task Coordinator summarizes and cannot take items"
+            "the Task Coordinator cannot take items"
         );
         let assignee = caller
             .assignee()
@@ -4557,7 +4522,7 @@ impl AgentiumApp {
             AssignTarget::Caller => {
                 anyhow::ensure!(
                     caller.coordinator_task.is_none(),
-                    "the Task Coordinator summarizes and cannot be assigned items"
+                    "the Task Coordinator cannot be assigned items"
                 );
                 let assignee = caller.assignee().context(
                     "a plain shell has no session to assign; name a tab with --to <title>",
@@ -9772,6 +9737,7 @@ impl AgentiumApp {
                 (task_id, showing_coordinator, self.render_overview_tabs(task_id, showing_coordinator, cx))
             });
         if let Some((task_id, true, tabs)) = coordinator_tabs {
+            overview.plans = Default::default();
             return v_flex()
                 .id("task-overview")
                 .size_full()
@@ -9791,6 +9757,7 @@ impl AgentiumApp {
         let mut content = v_flex()
             .id("task-overview")
             .size_full()
+            .track_scroll(&overview.plans.scroll)
             .overflow_y_scroll()
             .p_4()
             .gap_4()
@@ -9812,6 +9779,7 @@ impl AgentiumApp {
                 for issue in &task.issues {
                     content = content.child(self.render_issue_row(task_id, issue, &colors, cx));
                 }
+                content = content.children(self.render_plans(task_id, overview, &overview_entity, window, cx));
                 linked_prs = task.prs;
                 overview_task_id = Some(task_id);
             }
@@ -9967,7 +9935,7 @@ impl AgentiumApp {
             content = content.child(overview_section_header("Agents", &colors));
         }
         for card in agent_cards {
-            content = content.child(self.render_session_card(card, overview, &overview_entity, window, cx));
+            content = content.child(self.render_session_card(card, window, cx));
         }
         // Questions stand on their own: a session with a pending question is
         // listed here whether or not an item is assigned to it.
@@ -9992,6 +9960,8 @@ impl AgentiumApp {
             .iter()
             .filter(|question| {
                 question_askers.contains_key(&question.id)
+                    || (question.hub_task.is_some() && question.hub_task == overview_task_id
+                        && overview.plans.links.anchor(question.id).is_some())
                     || (question.live_tab().is_none()
                         && self.question_in_scope(question, &arena_ids, &paths, cx))
             })
@@ -10056,12 +10026,6 @@ impl AgentiumApp {
                 };
                 let info = self.tab_info(item.as_ref(), arena, cx);
                 let coordinator_provider = self.coordinator_provider_for_item(item.as_ref(), cx);
-                let session = match asker.as_ref() {
-                    Some(InboxAsker::ClaudeSession { session_id }) => {
-                        self.claude_sessions.get(session_id)
-                    }
-                    _ => None,
-                };
                 let model = item
                     .act_as::<codex_acp_view::CodexAcpView>(cx)
                     .and_then(|view| view.read(cx).current_model_name(cx))
@@ -10079,37 +10043,6 @@ impl AgentiumApp {
                     let (agent, model) = provider.names();
                     format!("Coordinator · {agent} / {model} (configured)")
                 }));
-                let acp_turn = item
-                    .act_as::<codex_acp_view::CodexAcpView>(cx)
-                    .and_then(|view| view.read(cx).overview_turn(cx));
-                let unsupported_codex_terminal = acp_turn.is_none()
-                    && session.is_none()
-                    && process.as_deref() == Some("codex");
-                let prompt = acp_turn
-                    .as_ref()
-                    .map(|turn| turn.0.clone())
-                    .or_else(|| session.map(|session| session.user_prompt.clone()))
-                    .filter(|text| !text.is_empty())
-                    .unwrap_or_else(|| {
-                        if unsupported_codex_terminal {
-                            "Codex terminal requests are not collected — use a Codex ACP tab for coordinator summaries".into()
-                        } else {
-                            "Request not available. Open the agent tab to view the conversation.".into()
-                        }
-                    });
-                let result = acp_turn
-                    .map(|turn| turn.1)
-                    .or_else(|| session.and_then(|session| session.result_title.clone()))
-                    .filter(|text| !text.is_empty())
-                    .unwrap_or_else(|| {
-                        if unsupported_codex_terminal {
-                            "Codex terminal results are not collected".into()
-                        } else {
-                            "No result received for this turn.".into()
-                        }
-                    });
-                let (request, request_summary) = self.coordinator_message(item.as_ref(), false, prompt, cx);
-                let (response, response_summary) = self.coordinator_message(item.as_ref(), true, result, cx);
                 let item_id = item.item_id();
                 let awaiting_answer = self.inbox_questions.iter().any(|question| {
                     question.resolution.is_none()
@@ -10145,30 +10078,21 @@ impl AgentiumApp {
                     question_ids,
                     coordinator: coordinator_provider.is_some(),
                     model: model_label,
-                    request,
-                    request_summary,
-                    response,
-                    response_summary,
                 });
             }
         }
         cards
     }
 
-    /// The row of a session that no open item is assigned to: name, model
-    /// and status on one line, the rest behind its context menu.
     fn render_session_card(
         &mut self,
         card: &SessionCard,
-        overview: &mut task_overview::TaskOverview,
-        overview_entity: &Entity<task_overview::TaskOverview>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let colors = cx.theme().colors().clone();
         let item_id = card.item.item_id();
         let arena_index = card.arena_index;
-        let show_context = overview.show_context.contains(&item_id);
         let focused = window.is_window_active()
             && self.is_active_tab(&card.arena, &card.pane, item_id, cx)
             && card.item.item_focus_handle(cx).contains_focused(window, cx);
@@ -10212,57 +10136,8 @@ impl AgentiumApp {
                             },
                         )),
                     )
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                            this.deploy_session_context_menu(item_id, show_context, event.position, window, cx);
-                        }),
-                    ),
             )
-            .when(show_context, |element| {
-                element.child(
-                    v_flex()
-                        .pl_6()
-                        .gap_2()
-                        .child(overview.render_message(item_id, "Request", card.request.clone(), card.request_summary.clone(), overview_entity.clone()))
-                        .child(overview.render_message(item_id, "Response", card.response.clone(), card.response_summary.clone(), overview_entity.clone())),
-                )
-            })
             .into_any_element()
-    }
-
-    fn deploy_session_context_menu(
-        &mut self,
-        item_id: EntityId,
-        showing_context: bool,
-        position: Point<Pixels>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let this = cx.entity();
-        self.badge_menu.take();
-        let context_menu = ContextMenu::build(window, cx, |menu, window, _| {
-            menu.entry(
-                if showing_context { "Hide Request and Response" } else { "Show Request and Response" },
-                None,
-                window.handler_for(&this, move |this, _window, cx| {
-                    this.overview.update(cx, |overview, cx| {
-                        if !overview.show_context.remove(&item_id) {
-                            overview.show_context.insert(item_id);
-                        }
-                        cx.notify();
-                    });
-                }),
-            )
-        });
-        window.focus(&context_menu.focus_handle(cx), cx);
-        let subscription =
-            cx.subscribe_in(&context_menu, window, |this, _, _: &DismissEvent, _, cx| {
-                this.context_menu.take();
-                cx.notify();
-            });
-        self.context_menu = Some((context_menu, position, subscription));
-        cx.notify();
     }
 
     fn question_in_scope(&self, question: &InboxQuestion, arena_ids: &[EntityId], paths: &[PathBuf], cx: &App) -> bool {
@@ -10313,7 +10188,16 @@ impl AgentiumApp {
         let mut elements = Vec::new();
         for row in pending {
             let asked_by = self.question_asker(row.id, &mut askers);
-            elements.push(self.render_inbox_question(row, asked_by, Some(&styles), cx));
+            let id = row.id;
+            elements.push(
+                v_flex()
+                    .id(SharedString::from(format!("overview-question-{id}")))
+                    .anchor_scroll(overview.plans.links.anchor(id))
+                    .min_w_0()
+                    .flex_shrink_0()
+                    .child(self.render_inbox_question(row, asked_by, Some(&styles), Some(&overview.plans.links), cx))
+                    .into_any_element()
+            );
         }
         if answered.is_empty() {
             return elements;
@@ -10347,6 +10231,9 @@ impl AgentiumApp {
                 .map(|asked_by| self.render_question_asker(question_id, asked_by, cx));
             elements.push(
                 v_flex()
+                    .id(SharedString::from(format!("answered-question-{question_id}")))
+                    .anchor_scroll(overview.plans.links.anchor(question_id))
+                    .children(overview.plans.links.buttons(question_id))
                     .gap_1()
                     .p_2()
                     .border_1()
@@ -10433,6 +10320,7 @@ impl AgentiumApp {
         }
         let pending_questions = self.pending_questions();
         view.update(cx, |view, cx| {
+            view.plan_links = overview.plans.links.clone();
             view.set_assignees(assignees, pending_sessions, cx);
             view.set_pending_questions(pending_questions, cx);
         });
@@ -11433,7 +11321,7 @@ impl AgentiumApp {
             .map(|row| {
                 div()
                     .mx_1()
-                    .child(self.render_inbox_question(row, None, None, cx))
+                    .child(self.render_inbox_question(row, None, None, None, cx))
                     .into_any_element()
             })
             .collect::<Vec<_>>();
@@ -11650,6 +11538,7 @@ impl AgentiumApp {
         // question it shows may be in Task Overview too, and two elements of
         // one Markdown entity would both move its selection.
         styles: Option<&QuestionTextStyles>,
+        plan_links: Option<&task_overview::PlanLinks>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let colors = cx.theme().colors().clone();
@@ -11746,6 +11635,7 @@ impl AgentiumApp {
                 h_flex()
                     .gap_2()
                     .items_start()
+                    .when_some(plan_links, |row, links| row.children(links.buttons(question_id)))
                     .child({
                         // The number, not the title, opens the asking tab:
                         // a click on the title would also end every drag
@@ -12354,7 +12244,7 @@ impl AgentiumApp {
                         .child(task.title.clone())
                         .into_any_element()
                 })
-                .children(task.status.clone().map(|status| {
+                .children(task.status.map(|status| {
                     div()
                         .flex_none()
                         .max_w(relative(0.4))
@@ -13549,9 +13439,9 @@ mod tests {
     }
 
     #[test]
-    fn a_coordinator_may_only_file_summarize_answer_and_report_itself() {
+    fn a_coordinator_may_only_file_propose_answer_and_report_itself() {
         let allowed = [
-            "coordinator_summary", "hub_answer", "hub_ack", "todo_add", "todo_assign",
+            "plan_list", "plan_propose", "hub_answer", "hub_ack", "todo_add", "todo_assign",
             "todo_list", "todo_sort", "task_info", "task_list", "tab_list", "tab_self",
         ];
         for request_type in allowed {
@@ -13561,7 +13451,7 @@ mod tests {
         }
         let refused = [
             "tab_send_message", "tab_new", "tab_log", "todo_ask", "todo_take", "todo_done",
-            "todo_update", "something_new",
+            "todo_update", "plan_set", "plan_take", "coordinator_summary", "something_new",
         ];
         for request_type in refused {
             let request = serde_json::json!({ "type": request_type });
@@ -13573,7 +13463,6 @@ mod tests {
             let other = serde_json::json!({ "type": request_type, "session_id": "agent" });
             assert!(coordinator_request_check(&own, Some("own")).is_ok());
             assert!(coordinator_request_check(&other, Some("own")).is_err());
-            // A Codex coordinator runs no Claude hooks.
             assert!(coordinator_request_check(&own, None).is_err());
         }
     }

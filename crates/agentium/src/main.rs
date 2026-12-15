@@ -46,11 +46,6 @@ struct Args {
 
 #[derive(clap::Subcommand)]
 enum Command {
-    /// Register Task Coordinator summaries for Task Overview
-    Coordinator {
-        #[command(subcommand)]
-        action: CoordinatorAction,
-    },
     /// Task Coordinator in limited auto mode: answer agents and acknowledge batches
     Hub {
         #[command(subcommand)]
@@ -69,6 +64,11 @@ enum Command {
     Tab {
         #[command(subcommand)]
         action: TabAction,
+    },
+    /// Task plans owned by the agents in this task
+    Plan {
+        #[command(subcommand)]
+        action: PlanAction,
     },
     /// Task board operations
     Task {
@@ -123,11 +123,56 @@ enum BacklogAction {
 }
 
 #[derive(clap::Subcommand)]
-enum CoordinatorAction {
-    Summary {
-        #[command(subcommand)]
-        action: CoordinatorSummaryAction,
+enum PlanAction {
+    /// Show this task's plans, revisions and change proposals
+    List,
+    /// Create or replace your plan. Use stable step ids across updates.
+    Set {
+        /// The plan id from list, required for updates
+        #[arg(long, requires = "revision")]
+        id: Option<String>,
+        #[arg(long, requires = "id")]
+        revision: Option<u64>,
+        /// A document with goal, approach, and steps [{id,title,status,group?,description?,reason?,links?}]
+        #[arg(long)]
+        json: String,
+        /// Resolve a reviewed proposal. Repeat for several proposals.
+        #[arg(long, requires = "id")]
+        resolve: Vec<String>,
     },
+    /// Suggest a change without editing another agent's plan
+    Propose {
+        id: String,
+        #[arg(long)]
+        revision: u64,
+        message: String,
+    },
+    /// Adopt a closed agent's plan after reviewing its current revision
+    Take {
+        id: String,
+        #[arg(long)]
+        revision: u64,
+    },
+}
+
+impl PlanAction {
+    fn request(self) -> anyhow::Result<serde_json::Value> {
+        use serde_json::json;
+        Ok(match self {
+            Self::List => json!({"type": "plan_list"}),
+            Self::Set { id, revision, json, resolve } => {
+                let document: serde_json::Value = serde_json::from_str(&json)?;
+                json!({
+                    "type": "plan_set", "id": id, "revision": revision,
+                    "document": document, "resolve": resolve
+                })
+            }
+            Self::Propose { id, revision, message } => {
+                json!({"type": "plan_propose", "id": id, "revision": revision, "message": message})
+            }
+            Self::Take { id, revision } => json!({"type": "plan_take", "id": id, "revision": revision}),
+        })
+    }
 }
 
 #[derive(clap::Subcommand)]
@@ -152,16 +197,6 @@ enum HubAction {
         /// The `batch_id` of the batch
         #[arg(long)]
         batch: String,
-    },
-}
-
-#[derive(clap::Subcommand)]
-enum CoordinatorSummaryAction {
-    Set {
-        #[arg(long)]
-        job_id: String,
-        #[arg(long)]
-        json: String,
     },
 }
 
@@ -552,10 +587,28 @@ mod claude_stop_title_tests {
     }
 
     #[test]
-    fn coordinator_summary_command_parses() {
+    fn plan_cli_requires_revision_for_an_existing_plan() -> anyhow::Result<()> {
         use clap::Parser as _;
-        let args = super::Args::try_parse_from(["agentium", "coordinator", "summary", "set", "--job-id", "job", "--json", "{}"]);
-        assert!(matches!(args.expect("valid CLI").command, Some(super::Command::Coordinator { .. })));
+        let parse = |args: &[&str]| super::Args::try_parse_from(args).map(|args| args.command);
+        assert!(parse(&["agentium", "plan", "list"]).is_ok());
+        assert!(parse(&["agentium", "plan", "set", "--id", "plan", "--json", "{}"]).is_err());
+        assert!(parse(&["agentium", "plan", "take", "plan"]).is_err());
+        assert!(parse(&["agentium", "plan", "propose", "plan", "--revision", "1", "add a check"]).is_ok());
+        let command = parse(&["agentium", "plan", "set", "--id", "plan", "--revision", "7", "--json", "{}", "--resolve", "proposal"]).expect("valid update");
+        let Some(super::Command::Plan { action }) = command else {
+            anyhow::bail!("expected the plan command");
+        };
+        let request = action.request().expect("valid JSON");
+        assert_eq!(request["type"], "plan_set");
+        assert_eq!(request["revision"], 7);
+        assert_eq!(request["resolve"], serde_json::json!(["proposal"]));
+        Ok(())
+    }
+
+    #[test]
+    fn removed_summary_command_is_rejected() {
+        use clap::Parser as _;
+        assert!(super::Args::try_parse_from(["agentium", "coordinator", "summary", "set"]).is_err());
     }
 
     #[test]
@@ -1234,7 +1287,7 @@ fn run_todo_action(action: TodoAction) -> anyhow::Result<()> {
                 );
             } else {
                 println!(
-                    "Asked in the Task Overview (question {}). End your turn now; the answer will arrive as a new message.",
+                    "Asked in Task Overview (question {}). If you have a plan, link this question to the blocked step. End your turn and wait for the answer.",
                     response["id"]
                 );
             }
@@ -2512,6 +2565,10 @@ fn handle_cli_request(
         return Task::ready(serde_json::json!({ "ok": false, "error": format!("{error:#}") }));
     }
 
+    if matches!(request["type"].as_str(), Some("plan_list" | "plan_set" | "plan_propose" | "plan_take")) {
+        return app.plan_request(peer_ancestor_pids, request, cx);
+    }
+
     // `task_info` returns its own `Task`, unlike every other request below
     // (which resolve synchronously): `--update` awaits `gh`/Backlog fetches, so
     // this needs its own conversion to `Task<Value>` rather than the
@@ -2568,9 +2625,6 @@ fn handle_cli_request(
     }
 
     let result: anyhow::Result<serde_json::Value> = match request["type"].as_str() {
-        Some("coordinator_summary") => app.coordinator_summary(
-            request["job_id"].as_str().unwrap_or_default(), request["summary"].clone(), cx,
-        ).map(|()| serde_json::json!({"ok": true})),
         Some("coordinator_claude_turn") => {
             let session = request["session_id"].as_str().unwrap_or_default();
             let prompt = request["request"].as_str().map(str::to_owned);
@@ -2976,13 +3030,13 @@ fn main() {
             );
             return;
         }
-        Some(Command::Coordinator { action: CoordinatorAction::Summary { action: CoordinatorSummaryAction::Set { job_id, json } } }) => {
-            let result = serde_json::from_str::<serde_json::Value>(&json)
-                .map_err(anyhow::Error::from)
-                .and_then(|summary| cli_request(serde_json::json!({ "type": "coordinator_summary", "job_id": job_id, "summary": summary })));
-            match result {
-                Ok(reply) => println!("{reply}"),
-                Err(error) => { eprintln!("agentium: {error:#}"); std::process::exit(1); }
+        Some(Command::Plan { action }) => {
+            match action.request().and_then(cli_request) {
+                Ok(response) => println!("{response:#}"),
+                Err(error) => {
+                    eprintln!("agentium: {error:#}");
+                    std::process::exit(1);
+                }
             }
             return;
         }

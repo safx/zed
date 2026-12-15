@@ -1510,6 +1510,7 @@ enum ItemText {
 
 /// The To do list of one task (or task-less arena) in Task Overview.
 pub(crate) struct InboxTodoView {
+    pub(crate) plan_links: crate::task_overview::PlanLinks,
     todos: Entity<InboxTodos>,
     scope: TodoScope,
     assignees: HashMap<u64, Vec<AssigneeRow>>,
@@ -1545,6 +1546,7 @@ impl InboxTodoView {
         let mut this = Self {
             todos,
             scope,
+            plan_links: Default::default(),
             assignees: HashMap::new(),
             pending_sessions: HashMap::new(),
             pending_questions: Vec::new(),
@@ -1562,6 +1564,16 @@ impl InboxTodoView {
         };
         this.reconcile(window, cx);
         this
+    }
+
+    pub(crate) fn reveal(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(item) = self.todos.read(cx).items().iter().find(|item| item.id == id) {
+            self.show_done |= !item.is_open();
+            self.show_aside |= item.aside;
+            self.show_stale |= item.is_stale(Utc::now());
+            self.sync_texts(cx);
+            cx.notify();
+        }
     }
 
     /// Re-points the view at another task. Note editors are kept: choices
@@ -2024,6 +2036,8 @@ impl InboxTodoView {
         let asks = open_asks(item, todos.items(), &self.pending_questions);
         let status_colors = cx.theme().status().clone();
         v_flex()
+            .id(SharedString::from(format!("todo-card-{todo_id}")))
+            .anchor_scroll(self.plan_links.anchor(todo_id))
             .flex_shrink_0()
             .min_w_0()
             .p_2()
@@ -2052,6 +2066,7 @@ impl InboxTodoView {
             .child(
                 h_flex()
                     .gap_2()
+                    .children(self.plan_links.buttons(todo_id))
                     .child(
                         div()
                             .text_xs()
@@ -2198,7 +2213,9 @@ impl InboxTodoView {
                                 .border_1()
                                 .border_color(colors.border_variant)
                                 .rounded_md()
-                                .child(ui::Label::new(state))
+                                .id(SharedString::from(format!("done-card-{}", item.id)))
+                                .anchor_scroll(self.plan_links.anchor(item.id))
+                                .child(h_flex().gap_1().children(self.plan_links.buttons(item.id)).child(ui::Label::new(state)))
                                 .children(self.render_text(item.id, ItemText::Title, &styles.done_title))
                                 .children(self.render_detail(
                                     item.id,
@@ -3669,6 +3686,21 @@ mod tests {
         todos.update(cx, |todos, cx| todos.set_choice(go_id, Some(TodoChoice::Go), cx));
         cx.run_until_parked();
         assert!(cx.debug_bounds("todo-text-1-Title").is_some());
+    }
+
+    #[gpui::test]
+    async fn plan_jump_opens_a_folded_group_without_sending_go(cx: &mut TestAppContext) {
+        let (todos, go_id, _, view, cx) = scoped_view(cx);
+        todos.update(cx, |todos, cx| {
+            todos.item_mut(go_id).expect("proposal").updated_at -= STALE_AFTER;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("todo-text-1-Title").is_none());
+        view.update(cx, |view, cx| view.reveal(go_id, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("todo-text-1-Title").is_some());
+        assert!(todos.read_with(cx, |todos, _| todos.choice(go_id).is_none()));
     }
 
     #[gpui::test]
