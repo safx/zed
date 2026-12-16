@@ -1037,6 +1037,23 @@ impl InboxTodos {
         self.holders.get(&todo_id).map(Vec::as_slice).unwrap_or_default()
     }
 
+    pub(crate) fn status(
+        &self,
+        item: &TodoItem,
+        busy: impl Fn(&InboxAsker) -> bool,
+    ) -> Option<ItemStatus> {
+        let working = self.holders(item.id).iter().any(busy);
+        item_status(item, working, self.is_interrupted(item.id))
+    }
+
+    pub(crate) fn working_for(&self, task: Uuid, asker: &InboxAsker) -> Vec<u64> {
+        self.items.iter()
+            .filter(|item| item.task_id == Some(task) && item.is_open())
+            .filter(|item| self.status(item, |holder| holder == asker) == Some(ItemStatus::Working))
+            .map(|item| item.id)
+            .collect()
+    }
+
     pub(crate) fn is_interrupted(&self, todo_id: u64) -> bool {
         self.interrupted.contains(&todo_id)
     }
@@ -1461,7 +1478,7 @@ pub(crate) struct AssigneeRow {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum ItemStatus {
+pub(crate) enum ItemStatus {
     Assigned,
     Requested,
     Working,
@@ -1469,7 +1486,7 @@ enum ItemStatus {
 }
 
 impl ItemStatus {
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             ItemStatus::Assigned => "Assigned",
             ItemStatus::Requested => "Requested",
@@ -2032,11 +2049,11 @@ impl InboxTodoView {
             }))
         });
         let todos = self.todos.read(cx);
-        let holders = todos.holders(todo_id);
-        let working = self.assignees.get(&todo_id).is_some_and(|rows| {
-            rows.iter().any(|row| row.busy && holders.contains(&row.asker))
+        let status = todos.status(item, |asker| {
+            self.assignees.get(&todo_id).is_some_and(|rows| {
+                rows.iter().any(|row| row.busy && &row.asker == asker)
+            })
         });
-        let status = item_status(item, working, todos.is_interrupted(todo_id));
         let asks = open_asks(item, todos.items(), &self.pending_questions);
         let status_colors = cx.theme().status().clone();
         v_flex()
@@ -3144,6 +3161,28 @@ mod tests {
     }
 
     #[gpui::test]
+    fn working_items_belong_to_one_task_and_holder(cx: &mut TestAppContext) {
+        let todos = store(cx);
+        let mut next_id = 1;
+        let task = Uuid::new_v4();
+        let [first, second] = todos.update(cx, |todos, cx| {
+            [task, Uuid::new_v4()].map(|task| {
+                let draft = draft(InboxTodoKind::Proposal, "Review", Some(task));
+                let id = todos.add(draft, &mut next_id, cx).expect("add proposal");
+                todos.assign(id, assignee("s1", None), cx).expect("assign");
+                id
+            })
+        });
+        send_go(&todos, &[first, second], cx);
+        todos.update(cx, |todos, cx| {
+            assert_eq!(todos.working_for(task, &claude("s1")), [first]);
+            assert!(todos.working_for(task, &claude("s2")).is_empty());
+            todos.session_stopped(&claude("s1"), cx);
+            assert!(todos.working_for(task, &claude("s1")).is_empty());
+        });
+    }
+
+    #[gpui::test]
     fn a_go_is_held_by_its_session_until_done_its_next_go_or_a_stop(cx: &mut TestAppContext) {
         let todos = store(cx);
         let mut next_id = 1;
@@ -3159,6 +3198,9 @@ mod tests {
         todos.read_with(cx, |todos, _| {
             assert_eq!(todos.holders(first), [claude("s1")]);
             assert_eq!(todos.holders(second), [claude("s1")]);
+            let item = todos.item(first).expect("requested proposal");
+            assert_eq!(todos.status(item, |asker| *asker == claude("s1")), Some(ItemStatus::Working));
+            assert_eq!(todos.status(item, |asker| *asker == claude("s2")), Some(ItemStatus::Requested));
         });
 
         // The next Go moves the session on without interrupting anything.

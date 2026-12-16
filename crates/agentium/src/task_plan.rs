@@ -187,6 +187,12 @@ impl Plans {
         }
     }
 
+    pub(crate) fn for_owner(&self, task: Uuid, owner: &InboxAsker) -> Option<&Plan> {
+        self.entries
+            .iter()
+            .find(|plan| plan.task == task && &plan.owner == owner)
+    }
+
     pub fn max_link_id(&self) -> u64 {
         self.entries
             .iter()
@@ -224,10 +230,10 @@ impl Plans {
                 (Some(*id), Some(*revision))
             }
         };
-        let already_owns = self
-            .entries
-            .iter()
-            .any(|plan| plan.task == actor.task && Some(&plan.owner) == actor.session.as_ref());
+        let already_owns = actor
+            .session
+            .as_ref()
+            .is_some_and(|owner| self.for_owner(actor.task, owner).is_some());
         let plan = if let Some(id) = id {
             let plan = self
                 .entries
@@ -577,6 +583,8 @@ mod tests {
         let links = HashSet::from([10, 11, 12]);
         let open = HashSet::from([author.owner()?.clone()]);
         let plan = plans.change(&author, set(None, document()?), &open, &links)?;
+        assert!(plans.for_owner(task, other.owner()?).is_none());
+        assert!(plans.for_owner(Uuid::new_v4(), author.owner()?).is_none());
         let take = |revision| Command::Take {
             id: plan.id,
             revision,
@@ -590,6 +598,11 @@ mod tests {
         );
         assert!(plans.change(&other, take(0), &closed, &links).is_err());
         let adopted = plans.change(&other, take(1), &closed, &links)?;
+        assert!(plans.for_owner(task, author.owner()?).is_none());
+        assert_eq!(
+            plans.for_owner(task, other.owner()?).map(|plan| plan.id),
+            Some(plan.id)
+        );
         assert_eq!(&adopted.owner, other.owner()?);
         assert_eq!(adopted.document, plan.document);
         assert_eq!(adopted.revision, 2);

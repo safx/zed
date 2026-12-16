@@ -1,7 +1,7 @@
 use crate::{AgentiumApp, inbox_todo_view::InboxTodoView};
 use crate::{
     QuestionTextStyles,
-    inbox_todo_view::{InboxTodoKind, TodoOutcome},
+    inbox_todo_view::{InboxTodoKind, ItemStatus, TodoOutcome},
     task_plan::{Document, Plan, Status, Step},
 };
 use gpui::{prelude::*, *};
@@ -134,6 +134,23 @@ pub(crate) struct OverviewPlans {
 }
 
 impl Status {
+    fn link_priority(self) -> u8 {
+        match self {
+            Self::InProgress => 0,
+            Self::Waiting | Self::Blocked => 1,
+            Self::Pending => 2,
+            Self::Done => 3,
+        }
+    }
+
+    fn emphasis(self) -> PlanEmphasis {
+        match self {
+            Self::Done => PlanEmphasis::Complete,
+            Self::InProgress => PlanEmphasis::Active,
+            Self::Pending | Self::Waiting | Self::Blocked => PlanEmphasis::Waiting,
+        }
+    }
+
     fn style(self) -> (IconName, Color, &'static str) {
         match self {
             Self::Pending => (IconName::Circle, Color::Muted, "Pending"),
@@ -153,12 +170,116 @@ fn change_label(before: &Document, step: &Step) -> Option<&'static str> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlanEmphasis {
+    Complete,
+    Active,
+    Waiting,
+}
+
+impl PlanEmphasis {
+    fn text_style(self, theme: &theme::Theme) -> (Hsla, FontWeight) {
+        match self {
+            Self::Complete => (theme.colors().text_muted, FontWeight::NORMAL),
+            Self::Waiting => (theme.colors().text, FontWeight::NORMAL),
+            Self::Active => {
+                let color = if theme.appearance().is_light() {
+                    black()
+                } else {
+                    white()
+                };
+                (color, FontWeight::BOLD)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum LinkState {
+    Question,
+    Assumed,
+    Answered,
+    YouDo,
+    Proposal(Option<ItemStatus>),
+    Resolved(InboxTodoKind, TodoOutcome),
+}
+
+impl LinkState {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Question => "Question",
+            Self::Assumed => "Assumed",
+            Self::Answered => "Answered",
+            Self::YouDo => "You do",
+            Self::Proposal(None) => "Open",
+            Self::Proposal(Some(status)) => status.label(),
+            Self::Resolved(_, TodoOutcome::Completed) => "Done",
+            Self::Resolved(_, TodoOutcome::Skipped) => "Skipped",
+            Self::Resolved(_, TodoOutcome::Dismissed) => "Dismissed",
+        }
+    }
+
+    fn needs_user(self) -> bool {
+        matches!(self, Self::Question | Self::YouDo)
+    }
+
+    fn icon(self) -> (IconName, Color) {
+        let icon = match self {
+            Self::Question | Self::Assumed | Self::Answered => IconName::CircleHelp,
+            Self::YouDo | Self::Resolved(InboxTodoKind::UserTask, _) => IconName::Person,
+            Self::Proposal(_) | Self::Resolved(InboxTodoKind::Proposal, _) => IconName::ListTodo,
+        };
+        let color = if self.needs_user() {
+            Color::Warning
+        } else {
+            Color::Accent
+        };
+        (icon, color)
+    }
+
+    fn emphasis(self, step: Status) -> PlanEmphasis {
+        match self {
+            Self::Answered | Self::Resolved(..) => PlanEmphasis::Complete,
+            Self::Question | Self::Proposal(Some(ItemStatus::Working)) => PlanEmphasis::Active,
+            Self::Assumed => PlanEmphasis::Waiting,
+            // A user action can unblock a current step or outlive a completed one.
+            Self::YouDo if step != Status::Pending => PlanEmphasis::Active,
+            Self::Proposal(_) if matches!(step, Status::InProgress | Status::Done) => {
+                PlanEmphasis::Active
+            }
+            Self::YouDo | Self::Proposal(_) => PlanEmphasis::Waiting,
+        }
+    }
+}
+
 struct ItemLabel {
     title: String,
-    state: String,
-    question: bool,
-    closed: bool,
-    needs_user: bool,
+    state: LinkState,
+}
+
+struct PlanLink<'a> {
+    primary: &'a Step,
+    item: Option<ItemLabel>,
+}
+
+fn plan_links(
+    document: &Document,
+    mut lookup: impl FnMut(u64) -> Option<ItemLabel>,
+) -> HashMap<u64, PlanLink<'_>> {
+    let mut links = HashMap::new();
+    for step in &document.steps {
+        for &id in &step.links {
+            let link = links.entry(id).or_insert_with(|| PlanLink {
+                primary: step,
+                item: lookup(id),
+            });
+            // Equal priorities keep the first step in the plan, even across groups.
+            if step.status.link_priority() < link.primary.status.link_priority() {
+                link.primary = step;
+            }
+        }
+    }
+    links
 }
 
 impl AgentiumApp {
@@ -168,44 +289,36 @@ impl AgentiumApp {
             .iter()
             .find(|question| question.id == id && question.hub_task == Some(task))
         {
-            let closed = question.resolution.is_some();
             return Some(ItemLabel {
                 title: question.question.clone(),
-                state: if closed {
-                    "Answered"
+                state: if question.resolution.is_some() {
+                    LinkState::Answered
                 } else if question.assumed {
-                    "Assumed"
+                    LinkState::Assumed
                 } else {
-                    "Question"
-                }
-                .to_string(),
-                question: true,
-                closed,
-                needs_user: !closed && !question.assumed,
+                    LinkState::Question
+                },
             });
         }
-        let item = self
-            .inbox_todos
-            .read(cx)
-            .items()
-            .iter()
-            .find(|item| item.id == id && item.task_id == Some(task))?;
-        let user = item.kind == InboxTodoKind::UserTask;
+        let todos = self.inbox_todos.read(cx);
+        let item = todos.item(id).filter(|item| item.task_id == Some(task))?;
         let state = match &item.resolution {
-            Some(resolution) => match resolution.outcome {
-                TodoOutcome::Skipped => "Skipped".into(),
-                TodoOutcome::Dismissed => "Dismissed".into(),
-                TodoOutcome::Completed => "Done".into(),
-            },
-            None if user => "You do".into(),
-            None => format!("{:?}", item.state),
+            Some(resolution) => LinkState::Resolved(item.kind, resolution.outcome),
+            None if item.kind == InboxTodoKind::UserTask => LinkState::YouDo,
+            None => LinkState::Proposal(todos.status(item, |asker| {
+                self.tab_for_asker(asker, cx)
+                    .and_then(|tab| tab.live())
+                    .is_some_and(|(arena, _, tab)| {
+                        matches!(
+                            self.tab_info(tab.as_ref(), &arena, cx).state,
+                            Some("running" | "permission")
+                        )
+                    })
+            })),
         };
         Some(ItemLabel {
             title: item.title.clone(),
             state,
-            question: false,
-            closed: !item.is_open(),
-            needs_user: user && item.is_open(),
         })
     }
 
@@ -269,18 +382,11 @@ impl AgentiumApp {
             let closed = name.is_none();
             let collapsed = plan.collapsed.unwrap_or(closed);
             let name = name.unwrap_or_else(|| format!("{} (closed)", plan.name));
-            let items = plan
-                .document
-                .steps
-                .iter()
-                .flat_map(|step| &step.links)
-                .filter_map(|&id| self.plan_item(task, id, cx).map(|item| (id, item)))
-                .collect();
             let card = PlanCard {
                 plan: &plan,
                 name: &name,
                 collapsed,
-                items,
+                links: plan_links(&plan.document, |id| self.plan_item(task, id, cx)),
                 view: view.downgrade(),
                 style: &style,
             };
@@ -346,7 +452,7 @@ struct PlanCard<'a> {
     plan: &'a Plan,
     name: &'a str,
     collapsed: bool,
-    items: HashMap<u64, ItemLabel>,
+    links: HashMap<u64, PlanLink<'a>>,
     view: WeakEntity<TaskOverview>,
     style: &'a QuestionTextStyles,
 }
@@ -506,6 +612,7 @@ impl PlanCard<'_> {
         let anchor = ScrollAnchor::for_handle(state.scroll.clone());
         let colors = cx.theme().colors().clone();
         let (icon, color, label) = step.status.style();
+        let (text_color, weight) = step.status.emphasis().text_style(cx.theme());
         // Keep the controls centered on the first line when the title wraps.
         let line_height = rems_from_px(23_f32);
         let first_line = || h_flex().flex_none().h(line_height).justify_center();
@@ -513,6 +620,8 @@ impl PlanCard<'_> {
             .gap_1()
             .items_start()
             .line_height(line_height)
+            .text_color(text_color)
+            .font_weight(weight)
             .min_w_0()
             .child(
                 first_line()
@@ -527,16 +636,13 @@ impl PlanCard<'_> {
                     .text_sm()
                     .debug_selector(|| format!("plan-title-{}", step.id))
                     .when(collapsed, |row| row.truncate())
-                    .when(!step.status.current(), |row| {
-                        row.text_color(colors.text_muted)
-                    })
                     .child(step.title.clone()),
             )
             .when_some(change_label(before, step), |row, change| {
-                row.child(div().text_xs().text_color(colors.text_accent).child(change))
+                row.child(div().text_xs().child(change))
             })
             .when(step.status.current(), |row| {
-                row.child(div().text_xs().text_color(color.color(cx)).child(label))
+                row.child(div().text_xs().child(label))
             });
         let expanded = !collapsed && state.expanded.contains(&key);
         if step.description.is_some() && !collapsed {
@@ -571,13 +677,7 @@ impl PlanCard<'_> {
             .anchor_scroll(Some(anchor.clone()))
             .child(title)
             .when_some(step.reason.clone(), |row, reason| {
-                row.child(
-                    div()
-                        .pl_5()
-                        .text_xs()
-                        .text_color(color.color(cx))
-                        .child(reason),
-                )
+                row.child(div().pl_5().text_xs().text_color(text_color).child(reason))
             });
         if expanded && let Some(description) = &step.description {
             if state
@@ -596,16 +696,20 @@ impl PlanCard<'_> {
                 )));
             }
         }
+        let mut references = Vec::new();
         for &id in &step.links {
-            let Some(item) = self.items.get(&id) else {
+            let Some(link) = self.links.get(&id) else {
+                continue;
+            };
+            let primary = link.primary.id == step.id;
+            let Some(item) = &link.item else {
                 if !collapsed {
-                    row = row.child(
-                        div()
-                            .pl_5()
-                            .text_xs()
-                            .text_color(colors.text_muted)
-                            .child(format!("#{id} unavailable")),
-                    );
+                    let missing = div().text_xs().text_color(colors.text_muted);
+                    if primary {
+                        row = row.child(missing.pl_5().child(format!("#{id} unavailable")));
+                    } else {
+                        references.push(missing.child(format!("#{id}")).into_any_element());
+                    }
                 }
                 continue;
             };
@@ -621,30 +725,34 @@ impl PlanCard<'_> {
                 status: step.status,
                 anchor: anchor.clone(),
             });
-            if collapsed && !item.needs_user {
+            if collapsed && !item.state.needs_user() {
                 continue;
             }
-            let overview = self.view.clone();
-            let question = item.question;
-            let answered = item.question && item.closed;
+            let button = self.link_button(step, id, item, target);
+            if !primary {
+                references.push(
+                    button
+                        .debug_selector(|| format!("plan-ref-{}-{id}", step.id))
+                        .flex_none()
+                        .text_color(colors.text_muted)
+                        .hover(|row| row.underline().text_color(colors.text))
+                        .child(format!("#{id}"))
+                        .into_any_element(),
+                );
+                continue;
+            }
+            let (icon, icon_color) = item.state.icon();
+            let (text_color, weight) = item.state.emphasis(step.status).text_style(cx.theme());
             row = row.child(
-                h_flex()
+                button
+                    .debug_selector(|| format!("plan-full-{}-{id}", step.id))
+                    .hover(|row| row.bg(colors.element_hover))
                     .pl_5()
                     .min_w_0()
                     .gap_1()
-                    .text_xs()
-                    .id(SharedString::from(format!(
-                        "plan-link-{}-{}-{id}",
-                        plan.id, step.id
-                    )))
-                    .text_color(if item.needs_user {
-                        cx.theme().status().warning
-                    } else {
-                        colors.text_accent
-                    })
-                    .cursor_pointer()
-                    .hover(|row| row.bg(colors.element_hover))
-                    .child(Icon::new(IconName::ArrowDownRight).size(IconSize::XSmall))
+                    .text_color(text_color)
+                    .font_weight(weight)
+                    .child(Icon::new(icon).size(IconSize::Small).color(icon_color))
                     .child(format!("#{id}"))
                     .child(
                         div()
@@ -653,47 +761,155 @@ impl PlanCard<'_> {
                             .truncate()
                             .child(item.title.clone()),
                     )
-                    .child(item.state.clone())
-                    .tooltip(Tooltip::text(item.title.clone()))
-                    .on_click(move |_, window, cx| {
-                        if let Some(overview) = overview.upgrade() {
-                            overview.update(cx, |overview, cx| {
-                                if answered {
-                                    overview.show_answered_questions = true;
-                                }
-                                if !question && let Some(todos) = &overview.todo_view {
-                                    todos.update(cx, |todos, cx| todos.reveal(id, cx));
-                                }
-                                cx.notify();
-                            });
-                            let target = target.clone();
-                            // Folded groups have no anchor position until their next layout.
-                            window.on_next_frame(move |window, cx| {
-                                target.scroll_to(window, cx);
-                                window.on_next_frame(|window, _| window.refresh());
-                            });
-                        }
-                    }),
+                    .child(item.state.label()),
             );
         }
+        if !references.is_empty() {
+            row = row.child(h_flex().pl_5().gap_x_2().flex_wrap().children(references));
+        }
         row.into_any_element()
+    }
+
+    fn link_button(
+        &self,
+        step: &Step,
+        id: u64,
+        item: &ItemLabel,
+        target: ScrollAnchor,
+    ) -> Stateful<Div> {
+        let overview = self.view.clone();
+        let link_state = item.state;
+        h_flex()
+            .text_xs()
+            .id(SharedString::from(format!(
+                "plan-link-{}-{}-{id}",
+                self.plan.id, step.id
+            )))
+            .cursor_pointer()
+            .tooltip(Tooltip::text(format!(
+                "{} · {}",
+                item.title,
+                link_state.label()
+            )))
+            .on_click(move |_, window, cx| {
+                if let Some(overview) = overview.upgrade() {
+                    overview.update(cx, |overview, cx| {
+                        match link_state {
+                            LinkState::Answered => overview.show_answered_questions = true,
+                            LinkState::Question | LinkState::Assumed => {}
+                            _ => {
+                                if let Some(todos) = &overview.todo_view {
+                                    todos.update(cx, |todos, cx| todos.reveal(id, cx));
+                                }
+                            }
+                        }
+                        cx.notify();
+                    });
+                    let target = target.clone();
+                    // Folded groups have no anchor position until their next layout.
+                    window.on_next_frame(move |window, cx| {
+                        target.scroll_to(window, cx);
+                        window.on_next_frame(|window, _| window.refresh());
+                    });
+                }
+            })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        ItemLabel, OverviewPlans, Plan, PlanCard, QuestionTextStyles, Status, change_label,
+        InboxTodoKind, ItemLabel, ItemStatus, LinkState, OverviewPlans, Plan, PlanCard,
+        PlanEmphasis, QuestionTextStyles, Status, TaskOverview, TodoOutcome, change_label,
+        plan_links,
     };
     use crate::InboxAsker;
     use gpui::{
-        Context, IntoElement, Modifiers, Render, Styled, TestAppContext, WeakEntity, Window, px,
+        AppContext as _, Context, Entity, FontWeight, IntoElement, Modifiers, Render, Styled,
+        Subscription, TestAppContext, VisualTestContext, WeakEntity, Window, px,
     };
+    use ui::{Color, IconName};
     use uuid::Uuid;
+
+    #[test]
+    fn plan_text_prioritizes_actionable_work_in_both_appearances() -> anyhow::Result<()> {
+        let registry = theme::ThemeRegistry::new(Box::new(assets::Assets));
+        theme_settings::load_bundled_themes(&registry);
+        for name in ["Ayu Dark", "Ayu Light"] {
+            let theme = registry.get(name)?;
+            let (active, weight) = Status::InProgress.emphasis().text_style(&theme);
+            let (waiting, waiting_weight) = Status::Pending.emphasis().text_style(&theme);
+            let (done, done_weight) = Status::Done.emphasis().text_style(&theme);
+            assert_eq!(weight, FontWeight::BOLD);
+            assert_eq!(waiting_weight, FontWeight::NORMAL);
+            assert_eq!(done_weight, FontWeight::NORMAL);
+            if theme.appearance().is_light() {
+                assert!(active.l < waiting.l && waiting.l < done.l);
+            } else {
+                assert!(active.l > waiting.l && waiting.l > done.l);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn link_icons_identify_the_work_and_emphasis_tracks_its_availability() {
+        use PlanEmphasis::{Active, Complete, Waiting};
+
+        let user = LinkState::YouDo;
+        let requested = LinkState::Proposal(Some(ItemStatus::Requested));
+        let working = LinkState::Proposal(Some(ItemStatus::Working));
+        let done = LinkState::Resolved(InboxTodoKind::UserTask, TodoOutcome::Completed);
+        assert_eq!(user.icon(), (IconName::Person, Color::Warning));
+        assert_eq!(requested.icon(), (IconName::ListTodo, Color::Accent));
+        assert_eq!(
+            LinkState::Question.icon(),
+            (IconName::CircleHelp, Color::Warning)
+        );
+        assert_eq!(done.icon().0, user.icon().0);
+        assert_eq!(user.emphasis(Status::Done), Active);
+        assert_eq!(user.emphasis(Status::Pending), Waiting);
+        assert_eq!(requested.emphasis(Status::Pending), Waiting);
+        assert_eq!(requested.emphasis(Status::InProgress), Active);
+        assert_eq!(working.emphasis(Status::Pending), Active);
+        assert_eq!(done.emphasis(Status::Waiting), Complete);
+        assert_eq!(LinkState::Question.emphasis(Status::Blocked), Active);
+        assert_eq!(LinkState::Answered.emphasis(Status::InProgress), Complete);
+        assert_eq!(LinkState::Assumed.emphasis(Status::Blocked), Waiting);
+    }
+
+    #[test]
+    fn each_item_uses_its_highest_priority_step_in_plan_order() -> anyhow::Result<()> {
+        let document = serde_json::from_value(serde_json::json!({
+            "goal":"Upgrade", "approach":"Try dev first",
+            "steps":[
+                {"id":"first","title":"First","status":"done","links":[1,2,3,4]},
+                {"id":"next","title":"Next","status":"pending","links":[2,3,4]},
+                {"id":"blocked","title":"Blocked","status":"blocked","reason":"Check","links":[3,4]},
+                {"id":"wait","title":"Wait","status":"waiting","links":[3,4]},
+                {"id":"run","title":"Run","status":"in_progress","group":"Other","links":[4]},
+                {"id":"parallel","title":"Parallel","status":"in_progress","links":[4]}
+            ]
+        }))?;
+        let mut lookups = 0;
+        let links = plan_links(&document, |_| {
+            lookups += 1;
+            None
+        });
+        assert_eq!(lookups, 4);
+        for (id, step) in [(1, "first"), (2, "next"), (3, "blocked"), (4, "run")] {
+            assert_eq!(
+                links.get(&id).map(|link| link.primary.id.as_str()),
+                Some(step)
+            );
+        }
+        Ok(())
+    }
 
     struct Example {
         plan: Plan,
         overview: OverviewPlans,
+        view: Entity<TaskOverview>,
     }
 
     impl Render for Example {
@@ -704,18 +920,17 @@ mod tests {
                 name: "Claude",
                 collapsed: self.plan.collapsed.unwrap_or_default(),
                 plan: &self.plan,
-                items: [(
-                    10,
-                    ItemLabel {
-                        title: "Review the rollout".into(),
-                        state: "Question".into(),
-                        closed: false,
-                        question: true,
-                        needs_user: true,
-                    },
-                )]
-                .into(),
-                view: WeakEntity::new_invalid(),
+                links: plan_links(&self.plan.document, |id| {
+                    Some(ItemLabel {
+                        title: format!("Linked item {id}"),
+                        state: match id {
+                            2102 => LinkState::Proposal(Some(ItemStatus::Working)),
+                            2086 => LinkState::Answered,
+                            _ => LinkState::Question,
+                        },
+                    })
+                }),
+                view: self.view.downgrade(),
                 style: &style,
             }
             .render(
@@ -730,8 +945,10 @@ mod tests {
         }
     }
 
-    #[gpui::test]
-    async fn collapsing_keeps_parallel_work_blockers_and_links(cx: &mut TestAppContext) {
+    fn open_plan(
+        cx: &mut TestAppContext,
+        steps: serde_json::Value,
+    ) -> (Entity<Example>, &mut VisualTestContext) {
         cx.update(|cx| {
             let settings = settings::SettingsStore::test(cx);
             cx.set_global(settings);
@@ -739,24 +956,90 @@ mod tests {
         });
         let id = Uuid::nil();
         let plan = Plan {
-            id, task: Uuid::new_v4(),
-            owner: InboxAsker::ClaudeSession{session_id:"agent".into()},
-            name:"Claude".into(), revision:1, proposals:Vec::new(),seen:None,collapsed:None,
-            document:serde_json::from_value(serde_json::json!({
+            id,
+            task: Uuid::new_v4(),
+            owner: InboxAsker::ClaudeSession {
+                session_id: "agent".into(),
+            },
+            name: "Claude".into(),
+            revision: 1,
+            proposals: Vec::new(),
+            seen: None,
+            collapsed: None,
+            document: serde_json::from_value(serde_json::json!({
                 "goal":"Trace sampling","approach":"Try dev first",
-                "steps":[
-                    {"id":"build","status":"done","title":"Build"},
-                    {"id":"test","status":"in_progress","title":"Check dev","description":"**Start** here."},
-                    {"id":"ci","status":"waiting","title":"Check CI"},
-                    {"id":"prod","status":"blocked","title":"Update the shared version and remove the temporary override in dev","links":[10],"reason":"Review monitors"},
-                    {"id":"later","status":"pending","title":"Enable rule"}
-                ]
-            })).expect("example"),
+                "steps":steps,
+            }))
+            .expect("example"),
         };
-        let (example, cx) = cx.add_window_view(|_, _| Example {
+        let view = cx.new(|cx| TaskOverview {
+            scope: None,
+            app: WeakEntity::new_invalid(),
+            focus_handle: cx.focus_handle(),
+            todo_view: None,
+            show_answered_questions: false,
+            plans: OverviewPlans::default(),
+            _subscription: Subscription::new(|| {}),
+        });
+        cx.add_window_view(|_, _| Example {
             plan,
             overview: OverviewPlans::default(),
+            view,
+        })
+    }
+
+    #[gpui::test]
+    async fn shared_links_show_one_title_and_clickable_numbers(cx: &mut TestAppContext) {
+        let (example, cx) = open_plan(
+            cx,
+            serde_json::json!([
+                {"id":"generate","status":"done","title":"Generate","links":[2102]},
+                {"id":"score","status":"pending","title":"Score","links":[2102,2086]},
+                {"id":"compare","status":"pending","title":"Compare","links":[2102,2086]}
+            ]),
+        );
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("plan-ref-generate-2102").is_some());
+        assert!(cx.debug_bounds("plan-full-score-2102").is_some());
+        assert!(cx.debug_bounds("plan-full-score-2086").is_some());
+        let todo = cx
+            .debug_bounds("plan-ref-compare-2102")
+            .expect("To do number");
+        let question = cx
+            .debug_bounds("plan-ref-compare-2086")
+            .expect("Question number");
+        assert_eq!(todo.top(), question.top());
+        assert!(todo.right() <= question.left());
+        cx.simulate_click(question.center(), Modifiers::none());
+        cx.run_until_parked();
+        example.read_with(cx, |example, cx| {
+            assert!(example.view.read(cx).show_answered_questions);
+            assert_eq!(example.overview.links.buttons(2102).len(), 3);
+            assert_eq!(example.overview.links.buttons(2086).len(), 2);
         });
+        example.update(cx, |example, cx| {
+            let steps = &mut example.plan.document.steps;
+            steps.last_mut().expect("comparison step").status = Status::InProgress;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("plan-ref-score-2102").is_some());
+        assert!(cx.debug_bounds("plan-full-compare-2102").is_some());
+        assert!(cx.debug_bounds("plan-full-compare-2086").is_some());
+    }
+
+    #[gpui::test]
+    async fn collapsing_keeps_parallel_work_blockers_and_links(cx: &mut TestAppContext) {
+        let (example, cx) = open_plan(
+            cx,
+            serde_json::json!([
+                {"id":"build","status":"done","title":"Build"},
+                {"id":"test","status":"in_progress","title":"Check dev","description":"**Start** here."},
+                {"id":"ci","status":"waiting","title":"Check CI","links":[11]},
+                {"id":"prod","status":"blocked","title":"Update the shared version and remove the temporary override in dev","links":[10,11],"reason":"Review monitors"},
+                {"id":"later","status":"pending","title":"Enable rule","links":[11]}
+            ]),
+        );
         cx.run_until_parked();
         assert!(cx.debug_bounds("plan-step-build").is_some());
         let single = cx.debug_bounds("plan-title-test").expect("single line");
@@ -772,6 +1055,8 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.debug_bounds("plan-step-build").is_none());
         assert!(cx.debug_bounds("plan-step-later").is_none());
+        assert!(cx.debug_bounds("plan-full-ci-11").is_some());
+        assert!(cx.debug_bounds("plan-ref-prod-11").is_some());
         for step in ["plan-step-test", "plan-step-ci", "plan-step-prod"] {
             assert!(cx.debug_bounds(step).is_some());
         }

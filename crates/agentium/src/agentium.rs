@@ -4548,7 +4548,7 @@ impl AgentiumApp {
                 serde_json::json!({
                     "type": "question",
                     "id": question.id,
-                    "agent": self.hub_agent_json(question.tab.as_ref(), question.asker.as_ref(), &question.arena_name, cx),
+                    "agent": self.hub_agent_json(task, question.tab.as_ref(), question.asker.as_ref(), &question.arena_name, cx),
                     "question": question.question,
                     "context": question.context,
                     "options": options,
@@ -4578,7 +4578,7 @@ impl AgentiumApp {
                 None => serde_json::json!({
                     "type": if completion.failure.is_some() { "failed" } else { "completed" },
                     "id": completion.id,
-                    "agent": self.hub_agent_json(completion.tab.as_ref(), completion.asker.as_ref(), &completion.arena_name, cx),
+                    "agent": self.hub_agent_json(task, completion.tab.as_ref(), completion.asker.as_ref(), &completion.arena_name, cx),
                     "title": completion.title,
                     "detail": completion.detail,
                     "failure": completion.failure,
@@ -4595,6 +4595,7 @@ impl AgentiumApp {
     /// (right after a restart) still goes to the hub.
     fn hub_agent_json(
         &self,
+        task: Uuid,
         tab: Option<&InboxTab>,
         asker: Option<&InboxAsker>,
         arena_name: &str,
@@ -4605,25 +4606,27 @@ impl AgentiumApp {
                 .and_then(|asker| self.tab_for_asker(asker, cx))
                 .and_then(|tab| tab.live())
         });
-        match live {
-            Some((arena, _, item)) => serde_json::json!({
-                "title": item.tab_content_text(0, cx).to_string(),
-                "arena": arena.read(cx).working_directory,
-                "arena_name": arena_name,
-                "kind": self.tab_info(item.as_ref(), &arena, cx).kind,
-            }),
-            None => serde_json::json!({
-                "title": null,
-                "arena": null,
-                "arena_name": arena_name,
-                "kind": null,
-            }),
-        }
+        let info = live.map(|(arena, _, item)| self.tab_info(item.as_ref(), &arena, cx));
+        let plan = asker.and_then(|owner| self.plans.for_owner(task, owner));
+        let working_todo_ids = match (plan, info.as_ref().and_then(|info| info.state)) {
+            (Some(plan), Some("running" | "permission")) => {
+                self.inbox_todos.read(cx).working_for(task, &plan.owner)
+            }
+            _ => Vec::new(),
+        };
+        serde_json::json!({
+            "title": info.as_ref().map(|info| &info.title),
+            "arena": info.as_ref().and_then(|info| info.arena.as_ref()),
+            "arena_name": arena_name,
+            "kind": info.as_ref().map(|info| info.kind),
+            "plan_id": plan.map(|plan| plan.id),
+            "working_todo_ids": working_todo_ids,
+        })
     }
 
     /// The agent behind a turn's owner (`claude:<session>` /
     /// `codex:<id>`), so the hub can tell whose turn it is.
-    pub(crate) fn hub_agent_for_owner(&self, owner: &str, cx: &App) -> serde_json::Value {
+    pub(crate) fn hub_agent_for_owner(&self, task: Uuid, owner: &str, cx: &App) -> serde_json::Value {
         let asker = match owner.split_once(':') {
             Some(("claude", session_id)) => Some(InboxAsker::ClaudeSession {
                 session_id: session_id.to_string(),
@@ -4643,7 +4646,7 @@ impl AgentiumApp {
             .and_then(|tab| tab.live())
             .map(|(arena, _, _)| arena.read(cx).name.clone())
             .unwrap_or_default();
-        self.hub_agent_json(None, asker.as_ref(), &arena_name, cx)
+        self.hub_agent_json(task, None, asker.as_ref(), &arena_name, cx)
     }
 
     /// The task as a batch shows it: its id for `task info --task`, and its
