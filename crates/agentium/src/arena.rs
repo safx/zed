@@ -29,10 +29,11 @@ use workspace::{
 };
 
 use crate::{
+    NewBranchDiff, NewClaudeCode, NewCodex, NewCodexAcp, NewDiffView, NewFileBrowser, NewGitGraph,
+    NewGitStatus, NewProjectSearch, OpenNewItemMenu, OpenSplitMenu, PaneContentType, ResumeAgentSession,
+    ResumeCodexConversation,
     codex_acp_persistence::{SavedCodexTab, validate_title},
     codex_acp_view::CodexAcpView,
-    NewBranchDiff, NewClaudeCode, NewCodexAcp, NewDiffView, NewFileBrowser, NewGitGraph, NewGitStatus,
-    NewProjectSearch, OpenNewItemMenu, OpenSplitMenu, PaneContentType, ResumeCodexConversation,
     file_browser_view::FileBrowserView,
     git_status_view::GitStatusView,
     questionnaire_view::{OpenAsText, QuestionnaireView},
@@ -41,6 +42,12 @@ use crate::{
 
 pub(crate) enum ArenaEvent {
     CodexTabsChanged,
+    CodexLimits(crate::codex_native::Limits),
+    CodexSessionChanged,
+    CodexStopped {
+        thread_id: uuid::Uuid,
+        persisted: bool,
+    },
     /// The active pane or a pane's active item changed.
     ActiveItemChanged,
     TerminalKeyInput { shell_pid: u32 },
@@ -87,7 +94,11 @@ pub(crate) struct Arena {
     codex_tab_subscriptions: HashMap<EntityId, Subscription>,
 }
 
-fn codex_tab_title(title: Option<String>, titles: &HashSet<String>) -> anyhow::Result<String> {
+fn agent_tab_title(
+    title: Option<String>,
+    titles: &HashSet<String>,
+    base: &str,
+) -> anyhow::Result<String> {
     if let Some(title) = title {
         validate_title(&title)?;
         anyhow::ensure!(
@@ -96,10 +107,10 @@ fn codex_tab_title(title: Option<String>, titles: &HashSet<String>) -> anyhow::R
         );
         return Ok(title);
     }
-    let mut title = "Codex ACP".to_owned();
+    let mut title = base.to_owned();
     let mut number = 2;
     while titles.contains(&title) {
-        title = format!("Codex ACP {number}");
+        title = format!("{base} {number}");
         number += 1;
     }
     Ok(title)
@@ -177,7 +188,7 @@ impl Arena {
             .collect();
         let saved = SavedCodexTab {
             id: uuid::Uuid::new_v4(),
-            title: codex_tab_title(None, &titles)?,
+            title: agent_tab_title(None, &titles, "Codex ACP")?,
             session_id,
         };
         self.add_codex_acp(None, Some(saved), window, cx)
@@ -204,7 +215,7 @@ impl Arena {
         let title = if let Some(saved) = &saved {
             saved.title.clone()
         } else {
-            codex_tab_title(title, &titles)?
+            agent_tab_title(title, &titles, "Codex ACP")?
         };
         self.activate_context(cx);
         let arena = cx.weak_entity();
@@ -290,7 +301,18 @@ impl Arena {
         let active_pane = pane.clone();
         let pids_for_terminal = session_state.ready_shell_pids.clone();
         cx.spawn_in(window, async move |_this, cx| {
-            let terminal = terminal_task.await?;
+            let terminal = terminal_task.await;
+            // The first restored item briefly receives focus while the arena's
+            // initial shell is starting. That focus isn't a request to resume.
+            active_pane.update(cx, |pane, cx| {
+                let tabs = pane
+                    .items_of_type::<crate::agent_sessions::Sleeping>()
+                    .collect::<Vec<_>>();
+                for tab in tabs {
+                    tab.update(cx, |tab, _| tab.armed = true);
+                }
+            });
+            let terminal = terminal?;
             cx.update(|window, cx| {
                 add_terminal_view_to_pane(
                     terminal,
@@ -379,6 +401,225 @@ impl Arena {
             anyhow::Ok(())
         })
         .detach_and_log_err(cx);
+    }
+
+    pub(crate) fn add_codex(
+        &mut self,
+        title: Option<String>,
+        resume: Option<uuid::Uuid>,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let launch = self.start_codex(title, resume, focus, window, cx);
+        cx.spawn_in(window, async move |_, cx| {
+            if let Err(error) = launch.await {
+                cx.update(|window, cx| {
+                    window.prompt(
+                        PromptLevel::Critical,
+                        "Could not open Codex",
+                        Some(&format!("{error:#}")),
+                        &["OK"],
+                        cx,
+                    )
+                })?
+                .await?;
+            }
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    pub(crate) fn start_codex(
+        &mut self,
+        title: Option<String>,
+        resume: Option<uuid::Uuid>,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<anyhow::Result<EntityId>> {
+        use anyhow::Context as _;
+        use settings::Settings as _;
+        use terminal::terminal_settings::TerminalSettings;
+
+        let Some(directory) = self.working_directory.clone() else {
+            return Task::ready(Err(anyhow::anyhow!("The arena has no working directory")));
+        };
+        let location = self
+            .worktree_id(cx)
+            .map(|worktree_id| settings::SettingsLocation {
+                worktree_id,
+                path: util::rel_path::RelPath::empty(),
+            });
+        let terminal_env = TerminalSettings::get(location, cx).env.clone();
+        let profile = crate::codex_native::permission_profile(cx);
+        let login = cx
+            .try_global::<crate::codex_acp_view::LoginEnvironmentReady>()
+            .cloned();
+        let project = self.project.clone();
+        let workspace = self.workspace.clone();
+        let pane = self.active_pane.downgrade();
+
+        cx.spawn_in(window, async move |arena, cx| {
+            if let Some(login) = login {
+                login
+                    .0
+                    .await
+                    .context("Login shell environment loading was cancelled")?;
+            }
+            let environment = project.read_with(cx, |project, _| project.environment().clone());
+            let mut environment = environment
+                .update(cx, |environment, cx| {
+                    environment.local_directory_environment(
+                        &Shell::System,
+                        Arc::from(directory.as_path()),
+                        cx,
+                    )
+                })
+                .await
+                .unwrap_or_default();
+            environment.extend(terminal_env);
+            let launch = cx
+                .background_spawn({
+                    let directory = directory.clone();
+                    async move { crate::codex_native::Launch::start(&directory, environment).await }
+                })
+                .await?;
+            let mut args = vec![
+                "--remote".to_string(),
+                launch.endpoint.clone(),
+                "-C".into(),
+                directory.to_string_lossy().into_owned(),
+            ];
+            if let Some(id) = resume {
+                args.extend(["resume".into(), id.to_string()]);
+            }
+            let shell = Shell::WithArguments {
+                program: "codex".into(),
+                args,
+                title_override: Some("Codex".into()),
+            };
+            let terminal = project
+                .update(cx, |project, cx| {
+                    project.create_terminal_with_shell(Some(directory), shell, cx)
+                })
+                .await?;
+            arena.update_in(cx, |arena, window, cx| {
+                let pane = pane.upgrade().context("The target pane was closed")?;
+                let titles = arena
+                    .center
+                    .panes()
+                    .iter()
+                    .flat_map(|pane| {
+                        pane.read(cx)
+                            .items()
+                            .map(|item| item.tab_content_text(0, cx).to_string())
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+                let title = agent_tab_title(title, &titles, "Codex")?;
+                let pid = terminal
+                    .read(cx)
+                    .pid_getter()
+                    .context("Codex terminal did not start")?
+                    .fallback_pid()
+                    .as_u32();
+                let tabs = arena.session_state.native_codex.clone();
+                let view = cx.new(|cx| {
+                    let mut view = TerminalView::new(
+                        terminal,
+                        workspace,
+                        None,
+                        project.downgrade(),
+                        window,
+                        cx,
+                    );
+                    view.set_custom_title(Some(title), cx);
+                    view.set_prompt_waiting_pids(arena.session_state.ready_shell_pids.clone());
+                    let id = cx.entity_id();
+                    let tabs = Rc::downgrade(&tabs);
+                    cx.on_release(move |_, _| {
+                        if let Some(tabs) = tabs.upgrade() {
+                            tabs.borrow_mut().remove(&id);
+                        }
+                    })
+                    .detach();
+                    view
+                });
+                let item_id = view.entity_id();
+                let (tab, events) = launch.attach(profile, cx);
+                tabs.borrow_mut().insert(item_id, tab);
+                pane.update(cx, |pane, cx| {
+                    pane.add_item(Box::new(view), true, focus, None, window, cx);
+                });
+                cx.spawn_in(window, async move |arena, cx| {
+                    let mut last = None;
+                    while let Ok(event) = events.recv().await {
+                        arena.update_in(cx, |arena, window, cx| {
+                            if !arena
+                                .session_state
+                                .native_codex
+                                .borrow()
+                                .contains_key(&item_id)
+                            {
+                                return;
+                            }
+                            match event {
+                                crate::codex_native::Event::Limits(limits) => {
+                                    cx.emit(ArenaEvent::CodexLimits(limits))
+                                }
+                                crate::codex_native::Event::State(state) => {
+                                    if let Some(id) = state.thread_id {
+                                        if let Some((thread_id, persisted)) = last
+                                            && thread_id != id
+                                        {
+                                            cx.emit(ArenaEvent::CodexStopped {
+                                                thread_id,
+                                                persisted,
+                                            });
+                                        }
+                                        if last != Some((id, state.persisted)) {
+                                            last = Some((id, state.persisted));
+                                            cx.emit(ArenaEvent::CodexSessionChanged);
+                                        }
+                                    }
+                                    cx.emit(ArenaEvent::TerminalTitleState {
+                                        item_id,
+                                        shell_pid: pid,
+                                        state: state.status.unwrap_or(TitleState::Empty),
+                                    });
+                                    cx.emit(ArenaEvent::ActiveItemChanged);
+                                }
+                                crate::codex_native::Event::Error(detail) => {
+                                    drop(window.prompt(
+                                        PromptLevel::Critical,
+                                        "Codex",
+                                        Some(&detail),
+                                        &["OK"],
+                                        cx,
+                                    ));
+                                }
+                            }
+                        })?;
+                    }
+                    arena.update(cx, |_, cx| {
+                        cx.emit(ArenaEvent::TerminalTitleState {
+                            item_id,
+                            shell_pid: pid,
+                            state: TitleState::Empty,
+                        });
+                        if let Some((thread_id, persisted)) = last {
+                            cx.emit(ArenaEvent::CodexStopped {
+                                thread_id,
+                                persisted,
+                            });
+                        }
+                    })
+                })
+                .detach_and_log_err(cx);
+                anyhow::Ok(item_id)
+            })?
+        })
     }
 
     pub(crate) fn add_claude_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -603,8 +844,53 @@ impl Arena {
         focus: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Task<anyhow::Result<()>>> {
         match content_type {
+            PaneContentType::Codex { resume } => {
+                anyhow::ensure!(
+                    command.is_empty(),
+                    "Codex tabs do not accept a terminal command"
+                );
+                if let Some(title) = title.as_deref() {
+                    validate_title(title)?;
+                    anyhow::ensure!(
+                        !self.center.panes().iter().any(|pane| pane
+                            .read(cx)
+                            .items()
+                            .any(|item| item.tab_content_text(0, cx).as_ref() == title)),
+                        "A tab titled {title:?} already exists"
+                    );
+                }
+                let launch = self.start_codex(title, resume, focus, window, cx);
+                return Ok(cx.spawn(async move |arena, cx| {
+                    let id = launch.await?;
+                    for _ in 0..300 {
+                        let state = arena
+                            .read_with(cx, |arena, _| {
+                                arena
+                                    .session_state
+                                    .native_codex
+                                    .borrow()
+                                    .get(&id)
+                                    .map(|tab| tab.state())
+                            })?
+                            .ok_or_else(|| anyhow::anyhow!("Codex closed during startup"))?;
+                        if let Some(thread_id) = state.thread_id {
+                            anyhow::ensure!(
+                                resume.is_none_or(|expected| expected == thread_id),
+                                "Codex opened a different thread"
+                            );
+                            return Ok(());
+                        }
+                        cx.background_executor()
+                            .timer(Duration::from_millis(100))
+                            .await;
+                    }
+                    anyhow::bail!(
+                        "No writable Codex conversation was reported. Check the Codex tab"
+                    )
+                }));
+            }
             PaneContentType::CodexAcp => {
                 anyhow::ensure!(
                     command.is_empty(),
@@ -674,7 +960,7 @@ impl Arena {
                 self.add_git_graph(window, cx);
             }
         }
-        Ok(())
+        Ok(Task::ready(Ok(())))
     }
 
     pub(crate) fn split_active_pane(
@@ -687,6 +973,7 @@ impl Arena {
         cx: &mut Context<Self>,
     ) {
         match content_type {
+            PaneContentType::Codex { .. } => log::error!("Use tab new to start Codex"),
             PaneContentType::CodexAcp => {
                 log::error!("Codex ACP tabs do not support pane split");
             }
@@ -782,6 +1069,7 @@ impl Arena {
     pub(crate) fn resume_claude_session(
         &mut self,
         session_id: String,
+        focus: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<anyhow::Result<EntityId>> {
@@ -806,7 +1094,7 @@ impl Arena {
                     project_weak,
                     ready_shell_pids,
                     &pane,
-                    true,
+                    focus,
                     window,
                     cx,
                 )
@@ -1160,7 +1448,19 @@ impl Arena {
                                 agent_submitted: false,
                             },
                         );
-                        self.watch_terminal_title(tv.entity_id(), shell_pid, terminal_entity, cx);
+                        if !self
+                            .session_state
+                            .native_codex
+                            .borrow()
+                            .contains_key(&tv.entity_id())
+                        {
+                            self.watch_terminal_title(
+                                tv.entity_id(),
+                                shell_pid,
+                                terminal_entity,
+                                cx,
+                            );
+                        }
                     }
                 }
             }
@@ -1497,8 +1797,22 @@ impl Render for Arena {
                     .on_action(cx.listener(|this, _: &NewClaudeCode, window, cx| {
                         this.add_claude_code(window, cx);
                     }))
+                    .on_action(cx.listener(|this, _: &NewCodex, window, cx| {
+                        this.add_codex(None, None, true, window, cx);
+                    }))
                     .on_action(cx.listener(|this, _: &NewCodexAcp, window, cx| {
                         this.add_codex_acp(None, None, window, cx).log_err();
+                    }))
+                    .on_action(cx.listener(|this, _: &ResumeAgentSession, window, cx| {
+                        this.workspace
+                            .update(cx, |workspace, cx| {
+                                workspace.toggle_modal(
+                                    window,
+                                    cx,
+                                    crate::agent_sessions::History::new,
+                                );
+                            })
+                            .log_err();
                     }))
                     .on_action(cx.listener(|this, _: &ResumeCodexConversation, window, cx| {
                         let Some(directory) = this.working_directory.clone() else {
@@ -1967,8 +2281,10 @@ pub(crate) fn new_agentium_pane(
                                         menu.key_context("AgentiumNewItemMenu")
                                             .context(focus_handle.clone())
                                             .action("Claude Code", NewClaudeCode.boxed_clone())
+                                            .action("Codex", NewCodex.boxed_clone())
                                             .action("Codex (ACP)", NewCodexAcp.boxed_clone())
-                                            .action("Resume Codex Conversation…", ResumeCodexConversation.boxed_clone())
+                                            .action("Resume Agent Session…", ResumeAgentSession.boxed_clone())
+                                            .action("Resume Codex (ACP)…", ResumeCodexConversation.boxed_clone())
                                             .action("Terminal", NewTerminal::default().boxed_clone())
                                             .action("Git Status", NewGitStatus.boxed_clone())
                                             .action("Git Graph", NewGitGraph.boxed_clone())
@@ -2102,13 +2418,13 @@ mod tests {
     fn codex_names_are_unique_and_validated() -> anyhow::Result<()> {
         let titles =
             std::collections::HashSet::from_iter(["Codex ACP".to_owned(), "Codex ACP 2".to_owned()]);
-        assert_eq!(super::codex_tab_title(None, &titles)?, "Codex ACP 3");
+        assert_eq!(super::agent_tab_title(None, &titles, "Codex ACP")?, "Codex ACP 3");
         assert_eq!(
-            super::codex_tab_title(Some("Reviewer".into()), &titles)?,
+            super::agent_tab_title(Some("Reviewer".into()), &titles, "Codex ACP")?,
             "Reviewer"
         );
         for title in ["Codex ACP", "", " ", "bad\nname"] {
-            assert!(super::codex_tab_title(Some(title.into()), &titles).is_err());
+            assert!(super::agent_tab_title(Some(title.into()), &titles, "Codex ACP").is_err());
         }
         Ok(())
     }

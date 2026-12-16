@@ -414,6 +414,7 @@ pub(crate) fn find_item_location(
 #[derive(Debug, PartialEq)]
 pub(crate) enum RestorePlan {
     ResumeClaude { arena_path: PathBuf, session_id: String },
+    ResumeCodex { arena_path: PathBuf, thread_id: Uuid },
     OpenArena { arena_path: PathBuf },
     Fallback(String),
 }
@@ -447,13 +448,16 @@ pub(crate) fn todo_restore_plan(
             arena_path,
             session_id: session_id.clone(),
         },
+        InboxAsker::Codex { thread_id } => RestorePlan::ResumeCodex {
+            arena_path,
+            thread_id: *thread_id,
+        },
         InboxAsker::CodexAcp { .. } => RestorePlan::OpenArena { arena_path },
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PendingRestore {
-    /// `claude --resume` is being started.
     Launching { asker: InboxAsker },
     /// Started in this tab; waiting for its session to reconnect.
     Launched { asker: InboxAsker, item_id: EntityId },
@@ -471,7 +475,7 @@ impl PendingRestore {
     }
 }
 
-/// Applies the outcome of starting `claude --resume`; returns the error to
+/// Applies the outcome of resuming the session and returns the error to
 /// show on the row when it failed.
 pub(crate) fn record_restore_launch(
     pending: &mut HashMap<u64, PendingRestore>,
@@ -1491,7 +1495,7 @@ fn item_status(item: &TodoItem, working: bool, interrupted: bool) -> Option<Item
     }
 }
 
-/// Claude Code tabs started for the item from Assign…: the wait for a
+/// Agent tabs started for the item from Assign… wait for a
 /// session, and the last failure, each shown while present.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct PendingSession {
@@ -3916,6 +3920,22 @@ mod tests {
             ),
             RestorePlan::OpenArena {
                 arena_path: PathBuf::from("/src/zed")
+            }
+        );
+
+        let thread_id = Uuid::new_v4();
+        assert_eq!(
+            todo_restore_plan(
+                &Assignee {
+                    asker: InboxAsker::Codex { thread_id },
+                    arena_path: Some(PathBuf::from("/src/zed")),
+                    arena_name: "zed".to_string(),
+                },
+                &[]
+            ),
+            RestorePlan::ResumeCodex {
+                arena_path: PathBuf::from("/src/zed"),
+                thread_id,
             }
         );
 

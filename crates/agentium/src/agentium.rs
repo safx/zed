@@ -1,5 +1,7 @@
 mod agent_notification;
+mod agent_sessions;
 mod arena;
+pub mod codex_native;
 mod codex_acp_persistence;
 mod codex_acp_resume;
 pub mod codex_acp_view;
@@ -76,7 +78,8 @@ pub enum ArenaSelector {
 pub struct TabInfo {
     pub title: String,
     pub kind: &'static str,
-    /// Claude hook state of a terminal tab: permission, running, ready, or idle.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<Uuid>,
     pub state: Option<&'static str>,
     pub arena: Option<PathBuf>,
 }
@@ -100,6 +103,7 @@ pub struct TaskInfoReply {
 }
 
 pub enum PaneContentType {
+    Codex { resume: Option<Uuid> },
     CodexAcp,
     Terminal,
     Diff,
@@ -110,7 +114,26 @@ pub enum PaneContentType {
     GitGraph,
 }
 
-actions!(agentium, [NewClaudeCode, NewCodexAcp, ResumeCodexConversation, NewDiffView, NewBranchDiff, NewProjectSearch, NewGitStatus, NewFileBrowser, NewGitGraph, OpenNewItemMenu, OpenSplitMenu, MoveTaskUp, MoveTaskDown]);
+actions!(
+    agentium,
+    [
+        NewClaudeCode,
+        NewCodex,
+        NewCodexAcp,
+        ResumeAgentSession,
+        ResumeCodexConversation,
+        NewDiffView,
+        NewBranchDiff,
+        NewProjectSearch,
+        NewGitStatus,
+        NewFileBrowser,
+        NewGitGraph,
+        OpenNewItemMenu,
+        OpenSplitMenu,
+        MoveTaskUp,
+        MoveTaskDown
+    ]
+);
 
 pub fn init_acp_host(cx: &mut App) {
     cx.set_global(agent_ui::AgentUiHost {
@@ -395,7 +418,7 @@ enum HubRecord {
 
 /// Whether a record goes to `task`'s hub in its next batch: made for that
 /// task, newer than the cursor, and still open. A finished turn without a
-/// session (a Codex TUI tab, Claude without hooks) has no text a hub could
+/// session (an unmanaged terminal) has no text a hub could
 /// use; one the user already looked at needs no hub.
 fn hub_record_due(record: HubRecord, id: u64, hub_task: Option<Uuid>, task: Uuid, after: u64) -> bool {
     if hub_task != Some(task) || id <= after {
@@ -621,6 +644,7 @@ fn next_inbox_id(
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum InboxAsker {
     ClaudeSession { session_id: String },
+    Codex { thread_id: Uuid },
     CodexAcp { saved_id: Uuid },
 }
 
@@ -724,6 +748,9 @@ impl InboxTab {
 
 impl InboxQuestion {
     fn belongs_to(&self, item_id: EntityId, asker: Option<&InboxAsker>) -> bool {
+        if let Some(InboxAsker::Codex { .. }) = &self.asker {
+            return self.asker.as_ref() == asker;
+        }
         self.tab.as_ref().is_some_and(|tab| tab.item.id() == item_id)
             || asker.is_some_and(|asker| self.asker.as_ref() == Some(asker))
     }
@@ -784,6 +811,8 @@ impl InboxQuestion {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct InboxCompletion {
     id: u64,
+    #[serde(default)]
+    arena_path: Option<PathBuf>,
     title: String,
     detail: String,
     arena_name: String,
@@ -825,6 +854,7 @@ struct FinishKey {
 /// A tab that is Completed or Failed at one Inbox sync.
 struct FinishedTab {
     item_id: EntityId,
+    arena_path: Option<PathBuf>,
     key: FinishKey,
     tab: Option<InboxTab>,
     asker: Option<InboxAsker>,
@@ -881,6 +911,7 @@ fn record_finished_tabs(
             0,
             InboxCompletion {
                 id,
+                arena_path: finished.arena_path,
                 title: finished.title,
                 detail: finished.detail,
                 arena_name: finished.arena_name,
@@ -972,6 +1003,7 @@ fn apply_ci_status(
         0,
         InboxCompletion {
             id,
+            arena_path: None,
             title,
             detail: format!("PR #{}", pull_request.number),
             arena_name,
@@ -1094,7 +1126,6 @@ struct InboxTodoRow {
 struct InboxQuestionRow {
     id: u64,
     is_active: bool,
-    /// The asking tab is open, so the question's number opens it.
     has_tab: bool,
     arena_name: String,
     resume_hint: Option<String>,
@@ -1192,6 +1223,7 @@ pub(crate) struct TerminalPidInfo {
 
 #[derive(Clone)]
 pub(crate) struct SharedSessionState {
+    native_codex: Rc<RefCell<HashMap<EntityId, codex_native::Tab>>>,
     pub ready_shell_pids: Rc<RefCell<HashSet<u32>>>,
     pub running_shell_pids: Rc<RefCell<HashSet<u32>>>,
     pub permission_shell_pids: Rc<RefCell<HashSet<u32>>>,
@@ -1203,6 +1235,7 @@ pub(crate) struct SharedSessionState {
 impl SharedSessionState {
     fn new() -> Self {
         Self {
+            native_codex: Default::default(),
             ready_shell_pids: Rc::new(RefCell::new(HashSet::new())),
             running_shell_pids: Rc::new(RefCell::new(HashSet::new())),
             permission_shell_pids: Rc::new(RefCell::new(HashSet::new())),
@@ -1502,6 +1535,7 @@ pub struct AgentiumApp {
     coordinator_poll: Option<Task<()>>,
     _coordinator_subscription: Subscription,
     _coordinator_quit_subscription: Subscription,
+    saved_sessions: Option<agent_sessions::Store>,
     codex_tabs: Entity<codex_acp_persistence::CodexAcpPersistence>,
     _codex_tabs_subscription: Subscription,
     _codex_quit_subscription: Subscription,
@@ -1527,6 +1561,7 @@ pub struct AgentiumApp {
     session_state: SharedSessionState,
     should_move_window: bool,
     rate_limits: Option<RateLimits>,
+    codex_limits: Option<codex_native::Limits>,
     _rate_limits_refresh_task: Option<Task<()>>,
     _busy_badge_refresh_task: Task<()>,
     // Reused across `collect_busy_terminal_infos` calls to avoid reconstructing
@@ -1675,12 +1710,63 @@ impl AgentiumApp {
             )
         });
         let codex_tabs_subscription = cx.observe(&codex_tabs, |_, _, cx| cx.notify());
+        if let Some(login) = cx
+            .try_global::<codex_acp_view::LoginEnvironmentReady>()
+            .cloned()
+        {
+            cx.spawn(async move |this, cx| {
+                if login.0.await.is_err() {
+                    return;
+                }
+                let environment = cx.update(|cx| {
+                    use settings::Settings as _;
+                    terminal::terminal_settings::TerminalSettings::get(None, cx)
+                        .env
+                        .clone()
+                });
+                if let Ok(Some(limits)) = cx
+                    .background_spawn(codex_native::Limits::read(environment))
+                    .await
+                {
+                    this.update(cx, |this, cx| {
+                        if this.codex_limits.is_none() {
+                            this.codex_limits = Some(limits);
+                            this.refresh_rate_limits(cx);
+                        }
+                    })
+                    .log_err();
+                }
+            })
+            .detach();
+        }
         let codex_quit_subscription = cx.on_app_quit(|this, cx| {
+            let sessions = this.snapshot_sessions(cx);
+            let unfinished = this
+                .session_state
+                .native_codex
+                .borrow()
+                .values()
+                .filter_map(|tab| tab.provisional_thread())
+                .collect::<Vec<_>>();
+            for id in unfinished {
+                this.stop_codex_session(id, false, cx);
+            }
+            let todo_write = this.inbox_todos.read(cx).writer().last();
+            this.session_state.native_codex.borrow_mut().clear();
             for arena in this.arenas.clone() {
                 this.sync_codex_tabs(&arena, cx);
             }
             let pending = this.codex_tabs.update(cx, |store, _| store.finish());
             async move {
+                if let Some(write) = todo_write
+                    && let Err(error) = write.await
+                {
+                    log::error!("Could not persist To do assignments before quit: {error}");
+                }
+                if let Some(sessions) = sessions {
+                    agent_sessions::save(&paths::data_dir().join("agent_sessions.json"), &sessions)
+                        .log_err();
+                }
                 if let Some(pending) = pending {
                     pending.await;
                 }
@@ -2002,6 +2088,8 @@ impl AgentiumApp {
             coordinator_poll: None,
             _coordinator_subscription: coordinator_subscription,
             _coordinator_quit_subscription: coordinator_quit_subscription,
+            saved_sessions: agent_sessions::load(&paths::data_dir().join("agent_sessions.json"))
+                .log_err(),
             codex_tabs,
             _codex_tabs_subscription: codex_tabs_subscription,
             _codex_quit_subscription: codex_quit_subscription,
@@ -2022,6 +2110,7 @@ impl AgentiumApp {
             title_driven_states: HashMap::new(),
             should_move_window: false,
             rate_limits: None,
+            codex_limits: None,
             _rate_limits_refresh_task: None,
             _busy_badge_refresh_task: busy_badge_refresh_task,
             // The RefreshKind here is irrelevant — no processes are loaded at
@@ -2176,6 +2265,24 @@ impl AgentiumApp {
                         this.sync_inbox_completions(cx);
                         this.sync_acp_cancellations(cx);
                     }
+                    ArenaEvent::CodexLimits(limits) => {
+                        this.codex_limits = Some(limits.clone());
+                        this.refresh_rate_limits(cx);
+                    }
+                    ArenaEvent::CodexStopped {
+                        thread_id,
+                        persisted,
+                    } => {
+                        let asker = InboxAsker::Codex {
+                            thread_id: *thread_id,
+                        };
+                        if this.tab_for_asker(&asker, cx).is_none() {
+                            this.stop_codex_session(*thread_id, *persisted, cx);
+                        }
+                    }
+                    ArenaEvent::CodexSessionChanged => {
+                        this.save_pr_session_mapping(arena.entity_id(), cx)
+                    }
                     ArenaEvent::ActiveItemChanged => cx.notify(),
                     // Claude session clearing routes through AgentiumApp because
                     // claude_sessions state lives here. Non-Claude task acknowledgment
@@ -2194,6 +2301,20 @@ impl AgentiumApp {
 
         self.arenas.push(arena_entity.clone());
         arena_entity.update(cx, |arena, cx| {
+            if let Some(directory) = &arena.working_directory
+                && let Some(sessions) = self
+                    .saved_sessions
+                    .as_ref()
+                    .and_then(|store| store.get(directory))
+            {
+                arena.active_pane.update(cx, |pane, cx| {
+                    for session in sessions {
+                        let tab =
+                            cx.new(|cx| agent_sessions::Sleeping::new(session.clone(), window, cx));
+                        pane.add_item_inner(Box::new(tab), false, false, false, None, window, cx);
+                    }
+                });
+            }
             for saved in saved_tabs {
                 arena.add_codex_acp(None, Some(saved), window, cx).log_err();
             }
@@ -3298,8 +3419,30 @@ impl AgentiumApp {
     ) {
         let Some(index) = self.arenas.iter().position(|ws| ws == workspace) else { return };
         if let Some(directory) = workspace.read(cx).working_directory.clone() {
+            if let Some(store) = &mut self.saved_sessions {
+                store.remove(&directory);
+            }
             self.codex_tabs
                 .update(cx, |store, cx| store.replace(directory, Vec::new(), cx));
+        }
+        let mut stopped = Vec::new();
+        for pane in workspace.read(cx).center.panes() {
+            for item in pane.read(cx).items() {
+                let state = self
+                    .session_state
+                    .native_codex
+                    .borrow()
+                    .get(&item.item_id())
+                    .map(|tab| tab.state());
+                if let Some(state) = state
+                    && let Some(thread_id) = state.thread_id
+                {
+                    stopped.push((thread_id, state.persisted));
+                }
+            }
+        }
+        for (thread_id, persisted) in stopped {
+            self.stop_codex_session(thread_id, persisted, cx);
         }
         let entity_id = workspace.entity_id();
         self._arena_subscriptions.remove(&entity_id);
@@ -3717,6 +3860,24 @@ impl AgentiumApp {
             .update(cx, |todos, cx| todos.session_stopped(asker, cx));
     }
 
+    fn stop_codex_session(&mut self, thread_id: Uuid, persisted: bool, cx: &mut Context<Self>) {
+        let asker = InboxAsker::Codex { thread_id };
+        self.release_todos_of(&asker, cx);
+        if !persisted {
+            self.inbox_todos.update(cx, |todos, cx| {
+                let ids = todos
+                    .items()
+                    .iter()
+                    .filter(|todo| todo.is_open() && todo.is_assigned_to(&asker))
+                    .map(|todo| todo.id)
+                    .collect::<Vec<_>>();
+                for id in ids {
+                    todos.unassign(id, &asker, cx).log_err();
+                }
+            });
+        }
+    }
+
     /// A count rather than the tab's state: the tab may be running again by
     /// the time this sees it.
     fn sync_acp_cancellations(&mut self, cx: &mut Context<Self>) {
@@ -3776,7 +3937,20 @@ impl AgentiumApp {
         command: Vec<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Task<anyhow::Result<()>>> {
+        if let PaneContentType::Codex {
+            resume: Some(thread_id),
+        } = content_type
+        {
+            anyhow::ensure!(
+                command.is_empty(),
+                "Codex tabs do not accept a terminal command"
+            );
+            if let Some(task) = self.activate_session(&InboxAsker::Codex { thread_id }, window, cx)
+            {
+                return Ok(task);
+            }
+        }
         let arena = match selector {
             ArenaSelector::Path(_) => self.resolve_arena(selector, cx)?,
             ArenaSelector::Caller { .. } => self
@@ -3789,7 +3963,12 @@ impl AgentiumApp {
         let in_active_arena = self
             .active_arena()
             .is_some_and(|active| active.entity_id() == arena.entity_id());
-        if !in_active_arena && !matches!(content_type, PaneContentType::Terminal) {
+        if !in_active_arena
+            && !matches!(
+                content_type,
+                PaneContentType::Terminal | PaneContentType::Codex { .. }
+            )
+        {
             anyhow::bail!("only terminal tabs can be added to an arena other than the active one");
         }
         arena.update(cx, |arena, cx| {
@@ -3825,11 +4004,20 @@ impl AgentiumApp {
         Some(getter.fallback_pid().as_u32())
     }
 
-    fn tab_process_id(&self, item: &dyn workspace::ItemHandle, cx: &App) -> Option<u32> {
+    fn tab_has_pid(&self, item: &dyn workspace::ItemHandle, pid: u32, cx: &App) -> bool {
+        if let Some(tab) = self
+            .session_state
+            .native_codex
+            .borrow_mut()
+            .get_mut(&item.item_id())
+            && tab.server_pid() == Some(pid)
+        {
+            return true;
+        }
         if let Some(view) = item.act_as::<codex_acp_view::CodexAcpView>(cx) {
-            view.read(cx).process_id(cx)
+            view.read(cx).process_id(cx) == Some(pid)
         } else {
-            self.terminal_shell_pid(item, cx)
+            self.terminal_shell_pid(item, cx) == Some(pid)
         }
     }
 
@@ -3839,18 +4027,50 @@ impl AgentiumApp {
         arena: &Entity<Arena>,
         cx: &App,
     ) -> TabInfo {
+        if let Some(tab) = item.act_as::<agent_sessions::Sleeping>(cx) {
+            let session = &tab.read(cx).session;
+            let thread_id = match session.asker {
+                InboxAsker::Codex { thread_id } => Some(thread_id),
+                _ => None,
+            };
+            return TabInfo {
+                title: session.title.clone(),
+                kind: if thread_id.is_some() {
+                    "codex"
+                } else {
+                    "terminal"
+                },
+                thread_id,
+                state: Some("sleeping"),
+                arena: arena.read(cx).working_directory.clone(),
+            };
+        }
         if let Some(view) = item.act_as::<codex_acp_view::CodexAcpView>(cx) {
             return TabInfo {
                 title: item.tab_content_text(0, cx).to_string(),
                 kind: "codex-acp",
+                thread_id: None,
                 state: Some(view.read(cx).state().cli_state()),
                 arena: arena.read(cx).working_directory.clone(),
             };
         }
         let is_terminal = item.act_as::<TerminalView>(cx).is_some();
+        let codex = self
+            .session_state
+            .native_codex
+            .borrow()
+            .get(&item.item_id())
+            .map(|tab| tab.state());
         TabInfo {
             title: item.tab_content_text(0, cx).to_string(),
-            kind: if is_terminal { "terminal" } else { "other" },
+            kind: if codex.is_some() {
+                "codex"
+            } else if is_terminal {
+                "terminal"
+            } else {
+                "other"
+            },
+            thread_id: codex.and_then(|state| state.thread_id),
             state: self.item_state(item, cx),
             arena: arena.read(cx).working_directory.clone(),
         }
@@ -3907,7 +4127,7 @@ impl AgentiumApp {
             for arena in &self.arenas {
                 for pane in arena.read(cx).center.panes() {
                     for item in pane.read(cx).items() {
-                        if self.tab_process_id(item.as_ref(), cx) == Some(*ancestor) {
+                        if self.tab_has_pid(item.as_ref(), *ancestor, cx) {
                             matches.push((arena.clone(), pane.clone(), item.boxed_clone()));
                         }
                     }
@@ -3988,24 +4208,73 @@ impl AgentiumApp {
         title: &str,
         selector: &ArenaSelector,
         submit: bool,
+        steer: bool,
         from: &str,
         text: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Task<anyhow::Result<()>>> {
         let item = self.unique_item_by_title(title, selector, cx)?;
-        self.send_message_to_item(item.as_ref(), submit, &with_from_line(from, text), window, cx)
+        anyhow::ensure!(
+            !(submit && steer),
+            "--steer and --submit cannot be used together"
+        );
+        let text = with_from_line(from, text);
+        if let Some(tab) = item.act_as::<agent_sessions::Sleeping>(cx) {
+            anyhow::ensure!(!steer, "Cannot steer a sleeping session");
+            return Ok(self.wake(tab, Some((text, submit)), window, cx));
+        }
+        self.deliver_to_tab(item.as_ref(), &text, submit, steer, window, cx)
+    }
+
+    fn deliver_to_tab(
+        &self,
+        item: &dyn workspace::ItemHandle,
+        text: &str,
+        submit: bool,
+        steer: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> anyhow::Result<Task<anyhow::Result<()>>> {
+        if (submit || steer)
+            && let Some(tab) = self
+                .session_state
+                .native_codex
+                .borrow()
+                .get(&item.item_id())
+        {
+            return tab.submit_confirmed(text, steer, cx);
+        }
+        anyhow::ensure!(!steer, "--steer requires a managed Codex tab");
+        Ok(Task::ready(self.send_message_to_item(
+            item, None, submit, text, window, cx,
+        )))
     }
 
     fn send_message_to_item(
         &self,
         item: &dyn workspace::ItemHandle,
+        asker: Option<&InboxAsker>,
         submit: bool,
         text: &str,
         window: &mut Window,
         cx: &mut App,
     ) -> anyhow::Result<()> {
         let title = item.tab_content_text(0, cx).to_string();
+        if let Some(tab) = self
+            .session_state
+            .native_codex
+            .borrow()
+            .get(&item.item_id())
+        {
+            if submit {
+                let Some(InboxAsker::Codex { thread_id }) = asker else {
+                    anyhow::bail!("No Codex conversation was selected");
+                };
+                return tab.submit(text, *thread_id);
+            }
+            tab.state().ready()?;
+        }
         if let Some(view) = item.act_as::<codex_acp_view::CodexAcpView>(cx) {
             return view.update(cx, |view, cx| view.send_message(text, submit, window, cx));
         }
@@ -4156,6 +4425,16 @@ impl AgentiumApp {
             });
         }
         let (arena, _pane, item) = self.tab_for_ancestors(peer_ancestor_pids, cx)?;
+        if let Some(tab) = self
+            .session_state
+            .native_codex
+            .borrow()
+            .get(&item.item_id())
+        {
+            tab.state()
+                .thread_id
+                .context("Codex is switching conversations")?;
+        }
         let arena_index = self.arenas.iter().position(|candidate| *candidate == arena);
         Ok(TodoCaller {
             asker: self.inbox_asker(item.as_ref(), cx),
@@ -4331,7 +4610,7 @@ impl AgentiumApp {
                 "title": item.tab_content_text(0, cx).to_string(),
                 "arena": arena.read(cx).working_directory,
                 "arena_name": arena_name,
-                "kind": if item.act_as::<codex_acp_view::CodexAcpView>(cx).is_some() { "codex-acp" } else { "terminal" },
+                "kind": self.tab_info(item.as_ref(), &arena, cx).kind,
             }),
             None => serde_json::json!({
                 "title": null,
@@ -4349,6 +4628,10 @@ impl AgentiumApp {
             Some(("claude", session_id)) => Some(InboxAsker::ClaudeSession {
                 session_id: session_id.to_string(),
             }),
+            Some(("codex-thread", id)) => id
+                .parse()
+                .ok()
+                .map(|thread_id| InboxAsker::Codex { thread_id }),
             Some(("codex", saved_id)) => Uuid::parse_str(saved_id)
                 .ok()
                 .map(|saved_id| InboxAsker::CodexAcp { saved_id }),
@@ -4604,7 +4887,7 @@ impl AgentiumApp {
     ) -> anyhow::Result<TodoCreator> {
         let caller = self.todo_caller(peer_ancestor_pids, cx)?;
         let asker = caller.asker.context(
-            "this tab is not running Claude Code or Codex ACP; close or edit the item from Task Overview",
+            "this tab is not running Claude Code, Codex or Codex ACP; close or edit the item from Task Overview",
         )?;
         Ok(TodoCreator::Session { asker })
     }
@@ -4709,13 +4992,14 @@ impl AgentiumApp {
         Ok(TodoListReply { items, questions })
     }
 
-    /// Starts a Claude Code tab in the arena for the item and assigns the
+    /// Starts an agent tab in the arena for the item and assigns the
     /// item once the tab's session is reported. The arena becomes the item's
     /// default for later sessions.
     fn start_session_for_todo(
         &mut self,
         todo_id: u64,
         arena_index: usize,
+        codex: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -4737,7 +5021,13 @@ impl AgentiumApp {
             .entry(todo_id)
             .or_default()
             .push(token);
-        let launch = arena.update(cx, |arena, cx| arena.start_claude_code(window, cx));
+        let launch = arena.update(cx, |arena, cx| {
+            if codex {
+                arena.start_codex(None, None, true, window, cx)
+            } else {
+                arena.start_claude_code(window, cx)
+            }
+        });
         cx.spawn(async move |this, cx| {
             let result = launch.await;
             this.update(cx, |this, cx| {
@@ -4764,7 +5054,7 @@ impl AgentiumApp {
                     }
                     Err(error) => {
                         this.todo_session_errors
-                            .insert(todo_id, format!("Could not start Claude Code: {error:#}"));
+                            .insert(todo_id, format!("Could not start agent: {error:#}"));
                     }
                 }
                 cx.notify();
@@ -4778,6 +5068,7 @@ impl AgentiumApp {
         &mut self,
         todo_id: u64,
         arena_path: PathBuf,
+        codex: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -4791,7 +5082,7 @@ impl AgentiumApp {
             })
         });
         match index {
-            Some(index) => self.start_session_for_todo(todo_id, index, window, cx),
+            Some(index) => self.start_session_for_todo(todo_id, index, codex, window, cx),
             None => {
                 let detail = self.arena_error.clone().unwrap_or_default();
                 self.todo_session_errors.insert(
@@ -4815,7 +5106,9 @@ impl AgentiumApp {
             Some(item) => item.tab_content_text(0, cx).to_string(),
             None => match &assignee.asker {
                 InboxAsker::ClaudeSession { .. } => "Claude (closed)".to_string(),
-                InboxAsker::CodexAcp { .. } => "Codex (closed)".to_string(),
+                InboxAsker::Codex { .. } | InboxAsker::CodexAcp { .. } => {
+                    "Codex (closed)".to_string()
+                }
             },
         }
     }
@@ -4916,53 +5209,86 @@ impl AgentiumApp {
                 );
             }
             menu = menu.separator();
-            match (own_live, own_closed) {
-                (Some(arena_index), _) => {
-                    menu = menu.entry(
-                        format!("New Claude Code · {}", own_live_name.unwrap_or_default()),
-                        None,
-                        window.handler_for(&this, move |this, window, cx| {
-                            this.start_session_for_todo(todo_id, arena_index, window, cx);
-                        }),
-                    );
-                }
-                (None, Some(path)) => {
-                    menu = menu.entry(
-                        format!("Reopen {own_closed_name} and start Claude Code"),
-                        None,
-                        window.handler_for(&this, move |this, window, cx| {
-                            this.start_session_for_todo_at_path(todo_id, path.clone(), window, cx);
-                        }),
-                    );
-                }
-                (None, None) => {
-                    for (arena_index, arena_name) in &other_arenas {
-                        let arena_index = *arena_index;
+            for (codex, name) in [(false, "Claude Code"), (true, "Codex")] {
+                match (own_live, own_closed.clone()) {
+                    (Some(arena_index), _) => {
                         menu = menu.entry(
-                            format!("New Claude Code · {arena_name}"),
+                            format!(
+                                "New {name} · {}",
+                                own_live_name.as_deref().unwrap_or_default()
+                            ),
                             None,
                             window.handler_for(&this, move |this, window, cx| {
-                                this.start_session_for_todo(todo_id, arena_index, window, cx);
+                                this.start_session_for_todo(
+                                    todo_id,
+                                    arena_index,
+                                    codex,
+                                    window,
+                                    cx,
+                                );
                             }),
                         );
+                    }
+                    (None, Some(path)) => {
+                        menu = menu.entry(
+                            format!("Reopen {own_closed_name} and start {name}"),
+                            None,
+                            window.handler_for(&this, move |this, window, cx| {
+                                this.start_session_for_todo_at_path(
+                                    todo_id,
+                                    path.clone(),
+                                    codex,
+                                    window,
+                                    cx,
+                                );
+                            }),
+                        );
+                    }
+                    (None, None) => {
+                        for (arena_index, arena_name) in &other_arenas {
+                            let arena_index = *arena_index;
+                            menu = menu.entry(
+                                format!("New {name} · {arena_name}"),
+                                None,
+                                window.handler_for(&this, move |this, window, cx| {
+                                    this.start_session_for_todo(
+                                        todo_id,
+                                        arena_index,
+                                        codex,
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                            );
+                        }
                     }
                 }
-            }
-            if item.arena_path.is_some() && !other_arenas.is_empty() {
-                let submenu_this = this.clone();
-                menu = menu.submenu("New Claude Code in another arena…", move |mut submenu, window, _| {
-                    for (arena_index, arena_name) in &other_arenas {
-                        let arena_index = *arena_index;
-                        submenu = submenu.entry(
-                            arena_name.clone(),
-                            None,
-                            window.handler_for(&submenu_this, move |this, window, cx| {
-                                this.start_session_for_todo(todo_id, arena_index, window, cx);
-                            }),
-                        );
-                    }
-                    submenu
-                });
+                if item.arena_path.is_some() && !other_arenas.is_empty() {
+                    let submenu_this = this.clone();
+                    let other_arenas = other_arenas.clone();
+                    menu = menu.submenu(
+                        format!("New {name} in another arena…"),
+                        move |mut submenu, window, _| {
+                            for (arena_index, arena_name) in &other_arenas {
+                                let arena_index = *arena_index;
+                                submenu = submenu.entry(
+                                    arena_name.clone(),
+                                    None,
+                                    window.handler_for(&submenu_this, move |this, window, cx| {
+                                        this.start_session_for_todo(
+                                            todo_id,
+                                            arena_index,
+                                            codex,
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                                );
+                            }
+                            submenu
+                        },
+                    );
+                }
             }
             menu
         });
@@ -4985,13 +5311,7 @@ impl AgentiumApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some((arena, pane, item)) = self
-            .tab_for_asker(&asker, cx)
-            .and_then(|tab| tab.item.upgrade())
-            .and_then(|item| inbox_todo_view::find_item_location(&self.arenas, item.item_id(), cx))
-            && let Some(index) = self.arenas.iter().position(|candidate| *candidate == arena)
-        {
-            self.navigate_to_item(index, &pane, item.as_ref(), window, cx);
+        if self.focus_session(&asker, window, cx) {
             return;
         }
         match self.pending_todo_restores.get(&todo_id).cloned() {
@@ -5049,6 +5369,7 @@ impl AgentiumApp {
     ) {
         let arena_path = match &plan {
             inbox_todo_view::RestorePlan::ResumeClaude { arena_path, .. }
+            | inbox_todo_view::RestorePlan::ResumeCodex { arena_path, .. }
             | inbox_todo_view::RestorePlan::OpenArena { arena_path } => arena_path.clone(),
             inbox_todo_view::RestorePlan::Fallback(_) => return,
         };
@@ -5066,7 +5387,8 @@ impl AgentiumApp {
             })
             .cloned();
         match plan {
-            inbox_todo_view::RestorePlan::ResumeClaude { session_id, .. } => {
+            inbox_todo_view::RestorePlan::ResumeClaude { .. }
+            | inbox_todo_view::RestorePlan::ResumeCodex { .. } => {
                 let Some(arena) = arena else {
                     let detail = self.arena_error.clone().unwrap_or_default();
                     self.todo_restore_errors.insert(
@@ -5077,13 +5399,14 @@ impl AgentiumApp {
                     );
                     return;
                 };
+                if self.focus_session(&asker, window, cx) {
+                    return;
+                }
+                let launch = agent_sessions::resume(&arena, &asker, true, window, cx);
                 self.pending_todo_restores.insert(
                     todo_id,
                     inbox_todo_view::PendingRestore::Launching { asker },
                 );
-                let launch = arena.update(cx, |arena, cx| {
-                    arena.resume_claude_session(session_id, window, cx)
-                });
                 cx.spawn(async move |this, cx| {
                     let result = launch.await;
                     this.update(cx, |this, cx| {
@@ -5137,7 +5460,14 @@ impl AgentiumApp {
                                 .tab_for_asker(asker, cx)
                                 .and_then(|tab| tab.item.upgrade())
                                 .context("the assigned tab is not open")?;
-                            self.send_message_to_item(item.as_ref(), true, message, window, cx)
+                            self.send_message_to_item(
+                                item.as_ref(),
+                                Some(asker),
+                                true,
+                                message,
+                                window,
+                                cx,
+                            )
                         },
                         cx,
                     )
@@ -5198,6 +5528,17 @@ impl AgentiumApp {
     }
 
     fn inbox_asker(&self, item: &dyn workspace::ItemHandle, cx: &App) -> Option<InboxAsker> {
+        if let Some(tab) = self
+            .session_state
+            .native_codex
+            .borrow()
+            .get(&item.item_id())
+        {
+            return tab
+                .state()
+                .thread_id
+                .map(|thread_id| InboxAsker::Codex { thread_id });
+        }
         if let Some(view) = item.act_as::<codex_acp_view::CodexAcpView>(cx) {
             return view
                 .read(cx)
@@ -5219,6 +5560,28 @@ impl AgentiumApp {
     /// asker, and drops questions that have lost their tab and have no asker
     /// to wait for. Completions stay until dismissed.
     fn bind_inbox_tabs(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let stale = |tab: &Option<InboxTab>, asker: &Option<InboxAsker>| {
+            if let (Some(tab), Some(InboxAsker::Codex { thread_id })) = (tab, asker) {
+                return self
+                    .session_state
+                    .native_codex
+                    .borrow()
+                    .get(&tab.item.id())
+                    .and_then(|tab| tab.state().thread_id)
+                    != Some(*thread_id);
+            }
+            false
+        };
+        for question in &mut self.inbox_questions {
+            if stale(&question.tab, &question.asker) {
+                question.tab = None;
+            }
+        }
+        for completion in &mut self.inbox_completions {
+            if stale(&completion.tab, &completion.asker) {
+                completion.tab = None;
+            }
+        }
         let mut found = Vec::new();
         for (index, question) in self.inbox_questions.iter().enumerate() {
             if question.live_tab().is_some() {
@@ -5280,7 +5643,7 @@ impl AgentiumApp {
             else {
                 session_errors.push((
                     todo_id,
-                    "The Claude Code tab closed before its session was reported.".to_string(),
+                    "The agent tab closed before its session was reported.".to_string(),
                 ));
                 return false;
             };
@@ -5288,7 +5651,7 @@ impl AgentiumApp {
                 if pending.started_at.elapsed() > PENDING_ASSIGNMENT_TIMEOUT {
                     session_errors.push((
                         todo_id,
-                        "The tab reported no Claude session in 3 minutes; check the Claude Code hooks, then assign the tab from Assign….".to_string(),
+                        "The tab reported no session in 3 minutes. Check the agent and retry from Assign….".to_string(),
                     ));
                     return false;
                 }
@@ -5402,6 +5765,7 @@ impl AgentiumApp {
                     && !self.is_tab_in_view(&arena.downgrade(), &info.pane, item_id, cx);
                 finished.push(FinishedTab {
                     item_id,
+                    arena_path: arena.read(cx).working_directory.clone(),
                     key,
                     tab: Some(InboxTab {
                         arena: arena.downgrade(),
@@ -5702,6 +6066,13 @@ impl AgentiumApp {
             return;
         }
         let Some((arena, pane, item)) = completion.live_tab() else {
+            if let (
+                Some(asker @ (InboxAsker::ClaudeSession { .. } | InboxAsker::Codex { .. })),
+                Some(path),
+            ) = (completion.asker.clone(), completion.arena_path.clone())
+            {
+                self.open_session(asker, path, window, cx);
+            }
             return;
         };
         let Some(arena_index) = self
@@ -5819,7 +6190,16 @@ impl AgentiumApp {
         );
         let result = self
             .question_target(&self.inbox_questions[position], cx)
-            .and_then(|item| self.send_message_to_item(item.as_ref(), true, &text, window, cx));
+            .and_then(|item| {
+                self.send_message_to_item(
+                    item.as_ref(),
+                    self.inbox_questions[position].asker.as_ref(),
+                    true,
+                    &text,
+                    window,
+                    cx,
+                )
+            });
         match &result {
             Ok(()) => {
                 self.inbox_questions[position].resolve(format!("{resolution_prefix}: {answer}"));
@@ -5834,8 +6214,7 @@ impl AgentiumApp {
         result
     }
 
-    /// The tab of the session that asked. A question without a session (a
-    /// Codex TUI tab) goes to its tab as it is.
+    /// A question from an unmanaged terminal only has its original tab to return to.
     fn question_target(
         &self,
         question: &InboxQuestion,
@@ -5956,6 +6335,13 @@ impl AgentiumApp {
             return;
         };
         let Some((arena, pane, item)) = question.live_tab() else {
+            if let (
+                Some(asker @ (InboxAsker::ClaudeSession { .. } | InboxAsker::Codex { .. })),
+                Some(path),
+            ) = (question.asker.clone(), question.arena_path.clone())
+            {
+                self.open_session(asker, path, window, cx);
+            }
             return;
         };
         let Some(arena_index) = self
@@ -6230,7 +6616,7 @@ impl AgentiumApp {
             for arena in &self.arenas {
                 for pane in arena.read(cx).center.panes() {
                     for item in pane.read(cx).items() {
-                        if self.tab_process_id(item.as_ref(), cx) == Some(*pid) {
+                        if self.tab_has_pid(item.as_ref(), *pid, cx) {
                             matches.push(arena.entity_id());
                         }
                     }
@@ -6290,6 +6676,16 @@ impl AgentiumApp {
         let sid_map = self.session_state.pid_to_session_id.borrow();
         let mut session_ids = HashSet::new();
         for tv_entity_id in &terminal_entity_ids {
+            if let Some(id) = self
+                .session_state
+                .native_codex
+                .borrow()
+                .get(tv_entity_id)
+                .and_then(|tab| tab.saved_thread())
+            {
+                session_ids.insert(format!("codex:{id}"));
+                continue;
+            }
             if let Some(pid_info) = pid_cache.get(tv_entity_id) {
                 if let Some(session_id) = sid_map.get(&pid_info.pid) {
                     session_ids.insert(session_id.clone());
@@ -7309,6 +7705,10 @@ impl AgentiumApp {
             received_at: Instant::now(),
         });
 
+        self.refresh_rate_limits(cx);
+    }
+
+    fn refresh_rate_limits(&mut self, cx: &mut Context<Self>) {
         self._rate_limits_refresh_task = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -7371,8 +7771,20 @@ impl AgentiumApp {
                                 && !self.is_coordinator_session(session_id, cx),
                         )
                     })
-                    // Title-driven agents (Codex) have no hook data; their
-                    // title carries the thread name and project instead.
+                    .or_else(|| {
+                        let native = self.session_state.native_codex.borrow();
+                        let source = native.get(&tv.entity_id())?.state().source?;
+                        let title = source
+                            .request
+                            .lines()
+                            .find(|line| !line.starts_with("[from:") && !line.trim().is_empty())?;
+                        let detail = source.response.lines().next().unwrap_or_default();
+                        Some((
+                            title.chars().take(160).collect(),
+                            detail.chars().take(200).collect(),
+                            !is_agent_message(&source.request),
+                        ))
+                    })
                     .unwrap_or_else(|| {
                         let title = tv.read(cx).terminal().read(cx).breadcrumb_text.clone();
                         let notify = self.session_state.terminal_pid_cache.borrow()
@@ -10013,12 +10425,26 @@ impl AgentiumApp {
         let mut cards = Vec::new();
         for pane in arena.read(cx).center.panes() {
             for item in pane.read(cx).items().cloned() {
-                let asker = self.inbox_asker(item.as_ref(), cx);
+                let asker = self.inbox_asker(item.as_ref(), cx).or_else(|| {
+                    Some(
+                        item.act_as::<agent_sessions::Sleeping>(cx)?
+                            .read(cx)
+                            .session
+                            .asker
+                            .clone(),
+                    )
+                });
                 let process = item.act_as::<TerminalView>(cx).and_then(|view| {
                     view.read(cx).terminal().read(cx).foreground_process_name()
                 });
                 let Some(icon) = arena_agent_icon(
-                    item.act_as::<codex_acp_view::CodexAcpView>(cx).is_some(),
+                    matches!(asker, Some(InboxAsker::Codex { .. }))
+                        || self
+                            .session_state
+                            .native_codex
+                            .borrow()
+                            .contains_key(&item.item_id())
+                        || item.act_as::<codex_acp_view::CodexAcpView>(cx).is_some(),
                     matches!(asker, Some(InboxAsker::ClaudeSession { .. })),
                     process.as_deref(),
                 ) else {
@@ -10031,6 +10457,7 @@ impl AgentiumApp {
                     .and_then(|view| view.read(cx).current_model_name(cx))
                     .or_else(|| match asker.as_ref() {
                         Some(InboxAsker::ClaudeSession { session_id }) => self.claude_models.get(session_id).cloned(),
+                        Some(InboxAsker::Codex { .. }) => self.session_state.native_codex.borrow().get(&item.item_id())?.state().model,
                         _ => None,
                     });
                 let model_label = model.map(|model| {
@@ -10053,6 +10480,7 @@ impl AgentiumApp {
                     "Awaiting answer"
                 } else {
                     match info.state {
+                        Some("sleeping") => "Sleeping",
                         Some("running") => "Running",
                         Some("ready") => "Completed",
                         Some("permission") => "Permission",
@@ -10269,7 +10697,9 @@ impl AgentiumApp {
             .find(|question| question.id == question_id)?;
         let (icon, name) = match question.asker.as_ref()? {
             InboxAsker::ClaudeSession { .. } => (IconName::AiClaude, "Claude (closed)"),
-            InboxAsker::CodexAcp { .. } => (IconName::AiOpenAi, "Codex (closed)"),
+            InboxAsker::Codex { .. } | InboxAsker::CodexAcp { .. } => {
+                (IconName::AiOpenAi, "Codex (closed)")
+            }
         };
         Some(QuestionAsker {
             icon: Some(icon),
@@ -10363,7 +10793,9 @@ impl AgentiumApp {
             for assignee in &item.assigned {
                 let icon = match &assignee.asker {
                     InboxAsker::ClaudeSession { .. } => Some(IconName::AiClaude),
-                    InboxAsker::CodexAcp { .. } => Some(IconName::AiOpenAi),
+                    InboxAsker::Codex { .. } | InboxAsker::CodexAcp { .. } => {
+                        Some(IconName::AiOpenAi)
+                    }
                 };
                 let live = self
                     .tab_for_asker(&assignee.asker, cx)
@@ -11021,10 +11453,21 @@ impl AgentiumApp {
     fn collect_inbox_entries(&self, cx: &App) -> InboxEntries {
         let mut entries = InboxEntries::default();
         for question in self.inbox_questions.iter().filter(|question| question.resolution.is_none()) {
+            let can_resume = question.arena_path.is_some()
+                && matches!(
+                    question.asker,
+                    Some(InboxAsker::ClaudeSession { .. } | InboxAsker::Codex { .. })
+                );
             let resume_hint = match (question.live_tab(), &question.asker) {
+                (None, _) if can_resume => {
+                    Some("Click the question number to resume the session.".to_string())
+                }
                 (Some(_), _) | (None, None) => None,
                 (None, Some(InboxAsker::ClaudeSession { session_id })) => Some(format!(
                     "Tab not open. Resume it with `claude --resume {session_id}`."
+                )),
+                (None, Some(InboxAsker::Codex { thread_id })) => Some(format!(
+                    "Tab not open. Resume it with `agentium tab new --type codex --resume {thread_id}`."
                 )),
                 (None, Some(InboxAsker::CodexAcp { .. })) => {
                     Some("Tab not open. Open its arena to restore it.".to_string())
@@ -11035,7 +11478,7 @@ impl AgentiumApp {
                 is_active: question.live_tab().is_some_and(|(arena, pane, item)| {
                     self.is_active_tab(&arena, &pane, item.item_id(), cx)
                 }),
-                has_tab: question.live_tab().is_some(),
+                has_tab: question.live_tab().is_some() || can_resume,
                 arena_name: question.arena_name.clone(),
                 resume_hint,
                 question: question.question.clone(),
@@ -11053,7 +11496,18 @@ impl AgentiumApp {
         let todos = self.inbox_todos.read(cx);
         for completion in &self.inbox_completions {
             let note = (completion.pull_request.is_none() && completion.live_tab().is_none())
-                .then_some("tab not open");
+                .then_some(
+                    if completion.arena_path.is_some()
+                        && matches!(
+                            completion.asker,
+                            Some(InboxAsker::Codex { .. } | InboxAsker::ClaudeSession { .. })
+                        )
+                    {
+                        "click to resume"
+                    } else {
+                        "tab not open"
+                    },
+                );
             let lane = if completion.failure.is_some() {
                 &mut entries.failed
             } else {
@@ -12056,8 +12510,10 @@ impl AgentiumApp {
                                     menu.key_context("AgentiumNewItemMenu")
                                         .context(focus_handle)
                                         .action("Claude Code", NewClaudeCode.boxed_clone())
+                                        .action("Codex", NewCodex.boxed_clone())
                                         .action("Codex (ACP)", NewCodexAcp.boxed_clone())
-                                        .action("Resume Codex Conversation…", ResumeCodexConversation.boxed_clone())
+                                        .action("Resume Agent Session…", ResumeAgentSession.boxed_clone())
+                                        .action("Resume Codex (ACP)…", ResumeCodexConversation.boxed_clone())
                                         .action("Terminal", workspace::NewTerminal::default().boxed_clone())
                                         .action("Git Status", NewGitStatus.boxed_clone())
                                         .action("Git Graph", NewGitGraph.boxed_clone())
@@ -12623,6 +13079,18 @@ impl Render for AgentiumApp {
             .on_action(cx.listener(|this, _: &NewClaudeCode, window, cx| {
                 this.update_active_arena(cx, |arena, cx| arena.add_claude_code(window, cx));
             }))
+            .on_action(cx.listener(|this, _: &NewCodex, window, cx| {
+                if let Some(arena) = this.active_arena() {
+                    arena.update(cx, |arena, cx| {
+                        arena.add_codex(None, None, true, window, cx)
+                    });
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ResumeAgentSession, window, cx| {
+                this.workspace_entity.update(cx, |workspace, cx| {
+                    workspace.toggle_modal(window, cx, agent_sessions::History::new);
+                });
+            }))
             .on_action(cx.listener(|this, _: &NewCodexAcp, window, cx| {
                 this.update_active_arena(cx, |arena, cx| {
                     arena.add_codex_acp(None, None, window, cx).log_err();
@@ -12763,6 +13231,58 @@ impl Render for AgentiumApp {
                                     .anchor(Anchor::BottomLeft)
                             }),
                     )
+                    .when_some(self.codex_limits.as_ref(), |sidebar, limits| {
+                        let now = chrono::Local::now().timestamp();
+                        sidebar.child(
+                            v_flex()
+                                .px_2()
+                                .pb_2()
+                                .gap_1()
+                                .child(div().h_px().mx_1().mb_1().bg(colors.border))
+                                .child(
+                                    div()
+                                        .px_1()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(colors.text_muted)
+                                        .child("Codex remaining"),
+                                )
+                                .children(
+                                    [("session", &limits.session), ("week", &limits.week)]
+                                        .into_iter()
+                                        .map(|(name, limit)| {
+                                            let limit = limit.as_ref().filter(|limit| {
+                                                limit.resets_at == 0 || limit.resets_at > now
+                                            });
+                                            let remaining = limit.map_or_else(
+                                                || "—".to_string(),
+                                                |limit| format!("{:.0}%", limit.remaining),
+                                            );
+                                            let reset = match limit {
+                                                Some(limit)
+                                                    if limit.resets_at > 0 && name == "session" =>
+                                                {
+                                                    format_resets_in(limit.resets_at)
+                                                }
+                                                Some(limit) if limit.resets_at > 0 => {
+                                                    format_resets_at_day(limit.resets_at)
+                                                }
+                                                _ => String::new(),
+                                            };
+                                            h_flex()
+                                                .px_1()
+                                                .justify_between()
+                                                .text_xs()
+                                                .child(format!("{name}  {remaining}"))
+                                                .child(
+                                                    div()
+                                                        .text_color(colors.text_muted)
+                                                        .child(reset),
+                                                )
+                                        }),
+                                ),
+                        )
+                    })
                     .when_some(self.rate_limits.as_ref(), |sidebar, rate_limits| {
                         let is_stale =
                             rate_limits.received_at.elapsed() > Duration::from_secs(3600);
@@ -12782,7 +13302,7 @@ impl Render for AgentiumApp {
                                                 .text_xs()
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(colors.text_muted)
-                                                .child("Rate limits"),
+                                                .child("Claude rate limits"),
                                         )
                                         .when(is_stale, |row| {
                                             row.child(
@@ -13620,6 +14140,7 @@ mod tests {
     ) -> FinishedTab {
         FinishedTab {
             item_id,
+            arena_path: None,
             key: FinishKey { failed, turn },
             tab: Some(InboxTab {
                 arena: tab.arena.clone(),
@@ -13897,6 +14418,7 @@ mod tests {
         let mut records = vec![InboxCompletion {
             id: 4,
             title: "Retry on 429".to_string(),
+            arena_path: None,
             detail: "PR #812".to_string(),
             arena_name: "zed".to_string(),
             completed_at: chrono::Utc::now(),

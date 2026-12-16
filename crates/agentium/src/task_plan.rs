@@ -147,7 +147,7 @@ impl Actor {
     fn owner(&self) -> Result<&InboxAsker> {
         self.session
             .as_ref()
-            .context("Only a Claude Code or Codex ACP agent can own a plan")
+            .context("Only a Claude Code, Codex or Codex ACP agent can own a plan")
     }
 }
 
@@ -432,7 +432,7 @@ impl AgentiumApp {
                 session: Some(
                     caller
                         .asker
-                        .context("Run this command from Claude Code or Codex ACP")?,
+                        .context("Run this command from Claude Code, Codex or Codex ACP")?,
                 ),
                 name: self.tab_info(caller.item.as_ref(), &arena, cx).title,
             }

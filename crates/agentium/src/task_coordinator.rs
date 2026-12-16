@@ -589,6 +589,7 @@ pub(crate) fn track_user_input(panel: Div, record: Rc<dyn Fn(&mut App)>) -> Div 
 fn asker_owner(asker: &InboxAsker) -> String {
     match asker {
         InboxAsker::ClaudeSession { session_id } => format!("claude:{session_id}"),
+        InboxAsker::Codex { thread_id } => format!("codex-thread:{thread_id}"),
         InboxAsker::CodexAcp { saved_id } => format!("codex:{saved_id}"),
     }
 }
@@ -1053,6 +1054,22 @@ impl AgentiumApp {
                 },
             ));
         }
+        if let Some(tab) = self
+            .session_state
+            .native_codex
+            .borrow()
+            .get(&item.item_id())
+        {
+            let state = tab.state();
+            let mut source = state.source?.as_ref().clone();
+            if source.request.is_empty() {
+                return None;
+            }
+            if state.status != Some(crate::arena::TitleState::Idle) {
+                source.response.clear();
+            }
+            return Some((format!("codex-thread:{}", state.thread_id?), source));
+        }
         let InboxAsker::ClaudeSession { session_id } = self.inbox_asker(item, cx)? else {
             return None;
         };
@@ -1325,7 +1342,7 @@ impl AgentiumApp {
             return false;
         }
         if let Err(error) =
-            self.send_message_to_item(view.item().as_ref(), true, message, window, cx)
+            self.send_message_to_item(view.item().as_ref(), None, true, message, window, cx)
         {
             self.coordinator_runtime.entry(task).or_default().error =
                 Some(format!("Could not send to the coordinator: {error:#}"));

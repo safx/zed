@@ -91,6 +91,11 @@ enum Command {
         #[arg(value_enum)]
         shell: clap_complete::Shell,
     },
+    /// Codex conversation history
+    Codex {
+        #[command(subcommand)]
+        action: CodexAction,
+    },
     /// Claude Code hook integration
     Claude {
         #[command(subcommand)]
@@ -228,7 +233,10 @@ enum TabAction {
     New {
         #[arg(long, default_value = "terminal")]
         r#type: PaneContentType,
-        /// Set the ACP tab name or override a terminal command title
+        /// Resume a Codex thread by its UUID (with --type codex)
+        #[arg(long)]
+        resume: Option<uuid::Uuid>,
+        /// Set the agent tab name or override a terminal command title
         #[arg(long)]
         title: Option<String>,
         /// Arena worktree to add the tab to; defaults to the arena this command runs in
@@ -238,7 +246,7 @@ enum TabAction {
         #[arg(last = true)]
         command: Vec<String>,
     },
-    /// Insert text into a terminal or ACP tab; fails unless exactly one title matches
+    /// Send text to one terminal, Codex or ACP tab identified by its exact title
     #[command(alias = "sendMessage")]
     SendMessage {
         /// Tab title to match exactly (errors on zero or multiple matches)
@@ -248,7 +256,10 @@ enum TabAction {
         /// (by process ancestry, then by current directory)
         #[arg(long)]
         arena: Option<PathBuf>,
-        /// Submit after inserting the message
+        /// Add input to the running turn of a managed Codex tab
+        #[arg(long, conflicts_with = "submit")]
+        steer: bool,
+        /// Submit the message, queuing it if managed Codex is busy
         #[arg(long)]
         submit: bool,
         /// Sender title for the `[from: ...]` line when the tab this command runs
@@ -388,6 +399,7 @@ enum TodoAction {
 
 #[derive(clap::ValueEnum, Clone)]
 enum PaneContentType {
+    Codex,
     CodexAcp,
     Terminal,
     Diff,
@@ -467,6 +479,25 @@ enum TaskAction {
     Done {
         /// Task selector: index from `task list`, UUID prefix, or title substring
         task: String,
+    },
+}
+
+#[derive(clap::Subcommand)]
+enum CodexAction {
+    /// List Codex sessions linked to pull requests
+    Sessions {
+        #[arg(long)]
+        pr: Option<u32>,
+        #[arg(long, short = 'a')]
+        all_worktrees: bool,
+    },
+    /// Search user and assistant messages with a regular expression
+    Grep {
+        pattern: String,
+        #[arg(long, short = 'c')]
+        only_current_worktree: bool,
+        #[arg(long, short = 'i')]
+        ignore_case: bool,
     },
 }
 
@@ -734,6 +765,56 @@ fn highlight_matches(line: &str, regex: &regex::Regex) -> String {
     out
 }
 
+async fn run_codex_grep(
+    pattern: &str,
+    only_current: bool,
+    ignore_case: bool,
+) -> anyhow::Result<bool> {
+    use std::io::IsTerminal as _;
+    let regex = regex::RegexBuilder::new(pattern)
+        .case_insensitive(ignore_case)
+        .build()?;
+    let paths = resolve_worktree_paths(only_current)?;
+    let mut client =
+        agentium::codex_native::Client::connect(&std::env::current_dir()?, Default::default())
+            .await?;
+    let color = std::io::stdout().is_terminal();
+    let mut found = false;
+    for session in client.sessions().await? {
+        let cwd = session.cwd.canonicalize().unwrap_or(session.cwd);
+        if !paths.iter().any(|path| cwd == std::path::Path::new(path)) {
+            continue;
+        }
+        let messages = client.messages(session.id).await?;
+        let mut output = std::io::stdout().lock();
+        for message in messages {
+            let Some(line) = message.text.lines().find(|line| regex.is_match(line)) else {
+                continue;
+            };
+            let timestamp = message
+                .timestamp
+                .and_then(|time| chrono::DateTime::from_timestamp(time, 0))
+                .map(|time| time.to_rfc3339())
+                .unwrap_or_default();
+            let prefix = format!(
+                "{}:{}:{}:{timestamp}",
+                session.id, message.turn, message.role
+            );
+            if color {
+                writeln!(
+                    output,
+                    "\x1b[33m{prefix}:\x1b[0m{}",
+                    highlight_matches(line, &regex)
+                )?;
+            } else {
+                writeln!(output, "{prefix}:{line}")?;
+            }
+            found = true;
+        }
+    }
+    Ok(found)
+}
+
 fn run_claude_grep(pattern: &str, only_current_worktree: bool, ignore_case: bool) {
     use std::io::{IsTerminal, Write};
 
@@ -924,6 +1005,9 @@ fn cli_request_if_running(
 ) -> anyhow::Result<Option<serde_json::Value>> {
     use anyhow::Context as _;
     request["ancestor_pids"] = serde_json::json!(get_ancestor_pids());
+    if let Ok(thread_id) = std::env::var("CODEX_THREAD_ID") {
+        request["codex_thread_id"] = serde_json::json!(thread_id);
+    }
     if let Ok(cwd) = std::env::current_dir().and_then(std::fs::canonicalize) {
         request["cwd"] = serde_json::json!(cwd);
     }
@@ -1054,11 +1138,17 @@ fn run_tab_action(action: TabAction) -> anyhow::Result<()> {
     match action {
         TabAction::New {
             r#type,
+            resume,
             title,
             arena,
             command,
         } => {
+            anyhow::ensure!(
+                resume.is_none() || matches!(r#type, PaneContentType::Codex),
+                "--resume requires --type codex"
+            );
             let content_type_str = match r#type {
+                PaneContentType::Codex => "codex",
                 PaneContentType::CodexAcp => "codex-acp",
                 PaneContentType::Terminal => "terminal",
                 PaneContentType::Diff => "diff",
@@ -1072,6 +1162,7 @@ fn run_tab_action(action: TabAction) -> anyhow::Result<()> {
                 .transpose()?;
             cli_request(serde_json::json!({
                 "type": "tab_new",
+                "resume": resume,
                 "content_type": content_type_str,
                 "title": title,
                 "arena": arena,
@@ -1080,6 +1171,7 @@ fn run_tab_action(action: TabAction) -> anyhow::Result<()> {
             Ok(())
         }
         TabAction::SendMessage {
+            steer,
             title,
             arena,
             submit,
@@ -1091,6 +1183,7 @@ fn run_tab_action(action: TabAction) -> anyhow::Result<()> {
                 .transpose()?;
             let response = cli_request(serde_json::json!({
                 "type": "tab_send_message",
+                "steer": steer,
                 "title": title,
                 "arena": arena,
                 "submit": submit,
@@ -2162,6 +2255,42 @@ mod codex_acp_cli_tests {
     use clap::Parser as _;
 
     #[test]
+    fn new_codex_and_steer_require_the_right_arguments() -> anyhow::Result<()> {
+        let thread = uuid::Uuid::new_v4();
+        let args = Args::try_parse_from([
+            "agentium",
+            "tab",
+            "new",
+            "--type",
+            "codex",
+            "--resume",
+            &thread.to_string(),
+        ])?;
+        assert!(
+            matches!(args.command, Some(Command::Tab { action: TabAction::New {
+            r#type: PaneContentType::Codex, resume: Some(id), ..
+        } }) if id == thread)
+        );
+        assert!(matches!(
+            parse_content_type(Some("codex")),
+            Some(agentium::PaneContentType::Codex { resume: None })
+        ));
+        let send = [
+            "agentium",
+            "tab",
+            "send-message",
+            "--title",
+            "Reviewer",
+            "hello",
+            "--steer",
+        ];
+        assert!(Args::try_parse_from(send).is_ok());
+        assert!(Args::try_parse_from(send.into_iter().chain(["--submit"])).is_err());
+        assert!(Args::try_parse_from(["agentium", "codex", "grep", "-ci", "test"]).is_ok());
+        Ok(())
+    }
+
+    #[test]
     fn codex_acp_type_survives_clap_and_ipc_parsing() {
         let args = Args::try_parse_from([
             "agentium",
@@ -2521,6 +2650,7 @@ fn cli_connection_reply(
 
 fn parse_content_type(value: Option<&str>) -> Option<agentium::PaneContentType> {
     Some(match value? {
+        "codex" => agentium::PaneContentType::Codex { resume: None },
         "codex-acp" => agentium::PaneContentType::CodexAcp,
         "terminal" => agentium::PaneContentType::Terminal,
         "diff" => agentium::PaneContentType::Diff,
@@ -2556,6 +2686,17 @@ fn handle_cli_request(
         },
     };
 
+    if let Ok(tab) = app.tab_self(peer_ancestor_pids, cx)
+        && tab.kind == "codex"
+        && (tab.thread_id.is_none()
+            || request["codex_thread_id"]
+                .as_str()
+                .is_some_and(|id| id.parse::<uuid::Uuid>().ok() != tab.thread_id))
+    {
+        return Task::ready(
+            serde_json::json!({"ok":false,"error":"The Codex command does not belong to the active conversation"}),
+        );
+    }
     if let agentium::CliCaller::Coordinator { claude_session, .. } = app.cli_caller(
         &agentium::PeerAncestry::from_kernel(peer_ancestor_pids.to_vec()),
         cx,
@@ -2639,7 +2780,14 @@ fn handle_cli_request(
             Ok(serde_json::json!({"ok": true}))
         }
         Some("tab_self") => app
-            .tab_self(&ancestor_pids, cx)
+            .tab_self(
+                if cfg!(target_os = "macos") {
+                    peer_ancestor_pids
+                } else {
+                    &ancestor_pids
+                },
+                cx,
+            )
             .map(|tab| serde_json::json!({ "ok": true, "tab": tab })),
         Some("tab_list") => app
             .tab_list(&selector, cx)
@@ -2667,8 +2815,19 @@ fn handle_cli_request(
                 _ => None,
             };
             let from = agentium::sender_label(verified.as_deref(), claimed);
-            app.handle_tab_send_message(title, &selector, submit, &from, text, window, cx)
-                .map(|()| serde_json::json!({ "ok": true, "warning": warning }))
+            let steer = request["steer"].as_bool().unwrap_or(false);
+            let delivery = app
+                .handle_tab_send_message(title, &selector, submit, steer, &from, text, window, cx);
+            return cx.spawn(async move |_, _| {
+                let result = match delivery {
+                    Ok(receipt) => receipt.await,
+                    Err(error) => Err(error),
+                };
+                match result {
+                    Ok(()) => serde_json::json!({ "ok": true, "warning": warning }),
+                    Err(error) => serde_json::json!({ "ok": false, "error": format!("{error:#}") }),
+                }
+            });
         }
         Some("tab_log") => {
             let title = request["title"].as_str().unwrap_or_default();
@@ -2676,21 +2835,38 @@ fn handle_cli_request(
             app.tab_log(title, &selector, lines, cx)
                 .map(|text| serde_json::json!({ "ok": true, "text": text }))
         }
-        Some("tab_new") => parse_content_type(request["content_type"].as_str())
-            .ok_or_else(|| anyhow::anyhow!("unknown content type {}", request["content_type"]))
-            .and_then(|content_type| {
-                let command: Vec<String> = request["command"]
-                    .as_array()
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|v| v.as_str().map(String::from))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let title = request["title"].as_str().map(String::from);
-                app.handle_tab_new(&selector, content_type, title, command, window, cx)
-            })
-            .map(|()| serde_json::json!({ "ok": true })),
+        Some("tab_new") => {
+            let launch = parse_content_type(request["content_type"].as_str())
+                .ok_or_else(|| anyhow::anyhow!("unknown content type {}", request["content_type"]))
+                .and_then(|mut content_type| {
+                    if !request["resume"].is_null() {
+                        let agentium::PaneContentType::Codex { resume } = &mut content_type else {
+                            anyhow::bail!("--resume requires --type codex");
+                        };
+                        *resume = Some(serde_json::from_value(request["resume"].clone())?);
+                    }
+                    let command: Vec<String> = request["command"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str().map(String::from))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let title = request["title"].as_str().map(String::from);
+                    app.handle_tab_new(&selector, content_type, title, command, window, cx)
+                });
+            return cx.spawn(async move |_, _| {
+                let result = match launch {
+                    Ok(task) => task.await,
+                    Err(error) => Err(error),
+                };
+                match result {
+                    Ok(()) => serde_json::json!({ "ok": true }),
+                    Err(error) => serde_json::json!({ "ok": false, "error": format!("{error:#}") }),
+                }
+            });
+        }
         Some("task_list") => Ok(serde_json::json!({ "ok": true, "tasks": app.task_list() })),
         Some("hub_answer") => request["question"]
             .as_u64()
@@ -3187,9 +3363,42 @@ fn main() {
             }
             return;
         }
-        Some(Command::Claude {
-            action: ClaudeAction::Sessions { pr, all_worktrees },
+        Some(Command::Codex {
+            action:
+                CodexAction::Grep {
+                    pattern,
+                    only_current_worktree,
+                    ignore_case,
+                },
         }) => {
+            let result =
+                smol::block_on(run_codex_grep(&pattern, only_current_worktree, ignore_case));
+            match result {
+                Ok(true) => return,
+                Ok(false) => std::process::exit(1),
+                Err(error) => {
+                    eprintln!("agentium: {error:#}");
+                    std::process::exit(2);
+                }
+            }
+        }
+        Some(
+            command @ (Command::Claude {
+                action: ClaudeAction::Sessions { .. },
+            }
+            | Command::Codex {
+                action: CodexAction::Sessions { .. },
+            }),
+        ) => {
+            let (codex, pr, all_worktrees) = match command {
+                Command::Claude {
+                    action: ClaudeAction::Sessions { pr, all_worktrees },
+                } => (false, pr, all_worktrees),
+                Command::Codex {
+                    action: CodexAction::Sessions { pr, all_worktrees },
+                } => (true, pr, all_worktrees),
+                _ => return,
+            };
             let project_paths = match resolve_worktree_paths(!all_worktrees) {
                 Ok(paths) => paths,
                 Err(err) => {
@@ -3216,6 +3425,11 @@ fn main() {
                 if let Some(project_sessions) = db.get(project_path) {
                     let mut rows: Vec<(u32, &str)> = Vec::new();
                     for (sid, data) in project_sessions {
+                        let sid = match (codex, sid.strip_prefix("codex:")) {
+                            (true, Some(id)) => id,
+                            (false, None) => sid.as_str(),
+                            _ => continue,
+                        };
                         for &pr_number in &data.pr {
                             if pr.is_none() || pr == Some(pr_number) {
                                 rows.push((pr_number, sid));
@@ -3270,11 +3484,16 @@ fn main() {
                     (direction, r#type, keep_focus, command)
                 }
             };
+            if matches!(content_type, PaneContentType::Codex) {
+                eprintln!("error: use tab new --type codex in the target pane");
+                std::process::exit(1);
+            }
             if matches!(content_type, PaneContentType::CodexAcp) {
                 eprintln!("error: Codex ACP tabs do not support pane split");
                 std::process::exit(1);
             }
             let content_type_str = match content_type {
+                PaneContentType::Codex => "codex",
                 PaneContentType::CodexAcp => "codex-acp",
                 PaneContentType::Terminal => "terminal",
                 PaneContentType::Diff => "diff",
@@ -3572,6 +3791,7 @@ fn main() {
                         .foreground_executor()
                         .block_on(settings_file_rx.next())
                         .unwrap_or_default();
+                    agentium::codex_native::load_settings(&initial_content, cx);
                     SettingsStore::update_global(cx, |store, cx| {
                         _ = store.set_user_settings(&initial_content, cx);
                     });
@@ -3579,6 +3799,7 @@ fn main() {
                     cx.spawn(async move |cx| {
                         let _settings_watcher = _settings_watcher;
                         while let Some(content) = settings_file_rx.next().await {
+                            cx.update(|cx| agentium::codex_native::load_settings(&content, cx));
                             cx.update_global(|store: &mut SettingsStore, cx| {
                                 _ = store.set_user_settings(&content, cx);
                             });
@@ -3656,6 +3877,7 @@ fn main() {
                         KeyBinding::new("cmd-t", agentium::OpenNewItemMenu, Some("Workspace")),
                         KeyBinding::new("cmd-t", agentium::OpenNewItemMenu, Some("Agentium")),
                         KeyBinding::new("c", agentium::NewClaudeCode, Some("AgentiumNewItemMenu")),
+                        KeyBinding::new("o", agentium::NewCodex, Some("AgentiumNewItemMenu")),
                         KeyBinding::new("t", workspace::NewTerminal::default(), Some("AgentiumNewItemMenu")),
                         KeyBinding::new("s", agentium::NewGitStatus, Some("AgentiumNewItemMenu")),
                         KeyBinding::new("g", agentium::NewGitGraph, Some("AgentiumNewItemMenu")),
