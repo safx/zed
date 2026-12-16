@@ -182,7 +182,7 @@ PRs include cached entries for closed arenas and manually linked task PRs.
 
 ### Plans
 
-When a task has plans, they appear just below its issues. Each plan shows one agent’s goal, approach and ordered steps, optionally grouped. The count is completed steps out of total steps. Expand a step for its Markdown explanation. Collapse the plan to keep current steps, reasons and requests for your attention in view. **New** and **Updated** compare steps against the last expanded view. Changes use stable step ids. The plan keeps its fold setting across restarts.
+When a task has plans, they appear just below its issues. Each plan shows one agent’s goal, approach and ordered steps, optionally grouped. The count is completed steps out of total steps. Expand a step for its Markdown explanation. Each completed step takes one line by default. Click its right-hand arrow to show the full title, explanation, reason and linked Questions and To do items. Collapse the plan to keep current steps, reasons and requests for your attention in view. **New** and **Updated** compare steps against the last expanded view. Changes use stable step ids. The plan keeps its fold setting across restarts.
 
 A step can link to any number of Questions or To do items in its task. A person marks a You do item, a checklist marks agent work, and a question mark identifies a Question. Icons use the warning color for open user tasks and questions awaiting an answer. Click a link to go to the existing controls, including folded items. The icon beside the item jumps back to the step.
 

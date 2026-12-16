@@ -609,6 +609,11 @@ impl PlanCard<'_> {
         let collapsed = self.collapsed;
         let owner = self.name;
         let key = (plan.id, step.id.clone());
+        let expanded = !collapsed && state.expanded.contains(&key);
+        let done = step.status == Status::Done;
+        let folded = done && !expanded;
+        let has_details = step.description.is_some()
+            || (done && (step.reason.is_some() || !step.links.is_empty()));
         let anchor = ScrollAnchor::for_handle(state.scroll.clone());
         let colors = cx.theme().colors().clone();
         let (icon, color, label) = step.status.style();
@@ -631,11 +636,13 @@ impl PlanCard<'_> {
             )
             .child(
                 div()
+                    .id("step-title")
                     .flex_1()
                     .min_w_0()
                     .text_sm()
                     .debug_selector(|| format!("plan-title-{}", step.id))
-                    .when(collapsed, |row| row.truncate())
+                    .when(collapsed || folded, |row| row.truncate().line_clamp(1))
+                    .when(folded, |row| row.tooltip(Tooltip::text(step.title.clone())))
                     .child(step.title.clone()),
             )
             .when_some(change_label(before, step), |row, change| {
@@ -644,8 +651,7 @@ impl PlanCard<'_> {
             .when(step.status.current(), |row| {
                 row.child(div().text_xs().child(label))
             });
-        let expanded = !collapsed && state.expanded.contains(&key);
-        if step.description.is_some() && !collapsed {
+        if has_details && !collapsed {
             let toggle = key.clone();
             let overview = self.view.clone();
             let disclosure = Disclosure::new(
@@ -663,7 +669,11 @@ impl PlanCard<'_> {
                     });
                 }
             });
-            title = title.child(first_line().child(disclosure));
+            title = title.child(
+                first_line()
+                    .debug_selector(|| format!("plan-disclosure-{}", step.id))
+                    .child(disclosure),
+            );
         }
         let mut row = v_flex()
             .min_w_0()
@@ -676,8 +686,14 @@ impl PlanCard<'_> {
             .debug_selector(|| format!("plan-step-{}", step.id))
             .anchor_scroll(Some(anchor.clone()))
             .child(title)
-            .when_some(step.reason.clone(), |row, reason| {
-                row.child(div().pl_5().text_xs().text_color(text_color).child(reason))
+            .when_some(step.reason.as_ref().filter(|_| !folded), |row, reason| {
+                row.child(
+                    div()
+                        .pl_5()
+                        .text_xs()
+                        .text_color(text_color)
+                        .child(reason.clone()),
+                )
             });
         if expanded && let Some(description) = &step.description {
             if state
@@ -703,7 +719,7 @@ impl PlanCard<'_> {
             };
             let primary = link.primary.id == step.id;
             let Some(item) = &link.item else {
-                if !collapsed {
+                if !collapsed && !folded {
                     let missing = div().text_xs().text_color(colors.text_muted);
                     if primary {
                         row = row.child(missing.pl_5().child(format!("#{id} unavailable")));
@@ -725,7 +741,7 @@ impl PlanCard<'_> {
                 status: step.status,
                 anchor: anchor.clone(),
             });
-            if collapsed && !item.state.needs_user() {
+            if folded || (collapsed && !item.state.needs_user()) {
                 continue;
             }
             let button = self.link_button(step, id, item, target);
@@ -908,15 +924,14 @@ mod tests {
 
     struct Example {
         plan: Plan,
-        overview: OverviewPlans,
         view: Entity<TaskOverview>,
+        _subscription: Subscription,
     }
 
     impl Render for Example {
         fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            self.overview.links.steps.clear();
             let style = QuestionTextStyles::new(window, cx);
-            PlanCard {
+            let card = PlanCard {
                 name: "Claude",
                 collapsed: self.plan.collapsed.unwrap_or_default(),
                 plan: &self.plan,
@@ -932,16 +947,15 @@ mod tests {
                 }),
                 view: self.view.downgrade(),
                 style: &style,
-            }
-            .render(
-                &mut self.overview,
-                cx.listener(|this, _, _, cx| {
-                    this.plan.collapsed = Some(!this.plan.collapsed.unwrap_or_default());
-                    cx.notify();
-                }),
-                cx,
-            )
-            .w(px(360.))
+            };
+            let toggle = cx.listener(|this, _, _, cx| {
+                this.plan.collapsed = Some(!this.plan.collapsed.unwrap_or_default());
+                cx.notify();
+            });
+            self.view.update(cx, |view, cx| {
+                view.plans.links.steps.clear();
+                card.render(&mut view.plans, toggle, cx).w(px(360.))
+            })
         }
     }
 
@@ -981,11 +995,58 @@ mod tests {
             plans: OverviewPlans::default(),
             _subscription: Subscription::new(|| {}),
         });
-        cx.add_window_view(|_, _| Example {
+        cx.add_window_view(|_, cx| Example {
             plan,
-            overview: OverviewPlans::default(),
+            _subscription: cx.observe(&view, |_, _, cx| cx.notify()),
             view,
         })
+    }
+
+    fn toggle_step(cx: &mut VisualTestContext, selector: &'static str) {
+        let arrow = cx.debug_bounds(selector).expect("step disclosure");
+        cx.simulate_click(arrow.center(), Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn completed_steps_fold_their_details_and_links_independently(cx: &mut TestAppContext) {
+        let (example, cx) = open_plan(
+            cx,
+            serde_json::json!([
+                {"id":"start","status":"done","title":"Start"},
+                {"id":"build","status":"done","title":"Update the shared version and remove the temporary override in dev","description":"**Verified** in dev.","reason":"Tests passed","links":[2102,2086]},
+                {"id":"verify","status":"done","title":"Verify","links":[11]},
+                {"id":"next","status":"pending","title":"Next","links":[12]}
+            ]),
+        );
+        cx.run_until_parked();
+        let single = cx.debug_bounds("plan-step-start").expect("single line");
+        assert!(cx.debug_bounds("plan-disclosure-start").is_none());
+        let folded = cx.debug_bounds("plan-step-build").expect("folded step");
+        assert_eq!(folded.size.height, single.size.height);
+        assert!(cx.debug_bounds("plan-full-build-2102").is_none());
+        assert!(cx.debug_bounds("plan-full-build-2086").is_none());
+        assert!(cx.debug_bounds("plan-full-next-12").is_some());
+        example.read_with(cx, |example, cx| {
+            let plans = &example.view.read(cx).plans;
+            assert_eq!(plans.links.buttons(2102).len(), 1);
+            assert!(plans.markdown.is_empty());
+        });
+
+        toggle_step(cx, "plan-disclosure-build");
+        let title = cx.debug_bounds("plan-title-build").expect("full title");
+        assert!(title.size.height > single.size.height);
+        assert!(cx.debug_bounds("plan-full-build-2102").is_some());
+        assert!(cx.debug_bounds("plan-full-build-2086").is_some());
+        assert!(cx.debug_bounds("plan-full-verify-11").is_none());
+        example.read_with(cx, |example, cx| {
+            assert_eq!(example.view.read(cx).plans.markdown.len(), 1);
+        });
+
+        toggle_step(cx, "plan-disclosure-build");
+        assert_eq!(cx.debug_bounds("plan-step-build"), Some(folded));
+        assert!(cx.debug_bounds("plan-full-build-2102").is_none());
+        assert!(cx.debug_bounds("plan-full-build-2086").is_none());
     }
 
     #[gpui::test]
@@ -999,7 +1060,11 @@ mod tests {
             ]),
         );
         cx.run_until_parked();
+        assert!(cx.debug_bounds("plan-ref-generate-2102").is_none());
+        toggle_step(cx, "plan-disclosure-generate");
         assert!(cx.debug_bounds("plan-ref-generate-2102").is_some());
+        toggle_step(cx, "plan-disclosure-generate");
+        assert!(cx.debug_bounds("plan-ref-generate-2102").is_none());
         assert!(cx.debug_bounds("plan-full-score-2102").is_some());
         assert!(cx.debug_bounds("plan-full-score-2086").is_some());
         let todo = cx
@@ -1013,9 +1078,10 @@ mod tests {
         cx.simulate_click(question.center(), Modifiers::none());
         cx.run_until_parked();
         example.read_with(cx, |example, cx| {
-            assert!(example.view.read(cx).show_answered_questions);
-            assert_eq!(example.overview.links.buttons(2102).len(), 3);
-            assert_eq!(example.overview.links.buttons(2086).len(), 2);
+            let view = example.view.read(cx);
+            assert!(view.show_answered_questions);
+            assert_eq!(view.plans.links.buttons(2102).len(), 3);
+            assert_eq!(view.plans.links.buttons(2086).len(), 2);
         });
         example.update(cx, |example, cx| {
             let steps = &mut example.plan.document.steps;
@@ -1060,9 +1126,11 @@ mod tests {
         for step in ["plan-step-test", "plan-step-ci", "plan-step-prod"] {
             assert!(cx.debug_bounds(step).is_some());
         }
-        example.read_with(cx, |example, _| {
+        example.read_with(cx, |example, cx| {
             let link = example
-                .overview
+                .view
+                .read(cx)
+                .plans
                 .links
                 .steps
                 .get(&10)
