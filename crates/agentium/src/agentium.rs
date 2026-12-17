@@ -13974,7 +13974,7 @@ mod tests {
         }
         let refused = [
             "tab_send_message", "tab_new", "tab_log", "todo_ask", "todo_take", "todo_done",
-            "todo_update", "plan_set", "plan_take", "coordinator_summary", "something_new",
+            "todo_update", "plan_set", "plan_patch", "plan_take", "coordinator_summary", "something_new",
         ];
         for request_type in refused {
             let request = serde_json::json!({ "type": request_type });

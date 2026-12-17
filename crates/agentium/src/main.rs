@@ -138,11 +138,34 @@ enum PlanAction {
         id: Option<String>,
         #[arg(long, requires = "id")]
         revision: Option<u64>,
-        /// A document with goal, approach, and steps [{id,title,status,group?,description?,reason?,links?}]
+        /// A document with goal, approach, and steps [{id,title,status,group?,description?,reason?,links?}].
+        /// Pass - to read JSON from standard input.
         #[arg(long)]
         json: String,
         /// Resolve a reviewed proposal. Repeat for several proposals.
         #[arg(long, requires = "id")]
+        resolve: Vec<String>,
+    },
+    /// Update your plan's goal, approach or steps and insert new steps in one revision.
+    Patch {
+        /// The plan id returned by list or set
+        #[arg(long)]
+        id: String,
+        /// The last revision returned by list, set or patch
+        #[arg(long)]
+        revision: u64,
+        /// Supply changed fields only, e.g. {"steps":[{"id":"dev","status":"done"}]}.
+        /// Use null to clear optional fields. Use add_links and remove_links for individual ids
+        /// or links for full replacement. Add steps with insert [{after,step}] in array order.
+        /// Omit after to append, use null to prepend or name a step to insert after it.
+        /// Pass - to read JSON from standard input.
+        #[arg(long)]
+        json: String,
+        /// Include the full changed steps. Insertions always report their positions in inserted_after.
+        #[arg(long)]
+        show_changed: bool,
+        /// Resolve a reviewed proposal. Repeat for several proposals.
+        #[arg(long)]
         resolve: Vec<String>,
     },
     /// Suggest a change without editing another agent's plan
@@ -161,15 +184,30 @@ enum PlanAction {
 }
 
 impl PlanAction {
-    fn request(self) -> anyhow::Result<serde_json::Value> {
+    fn request(self, stdin: impl std::io::Read) -> anyhow::Result<serde_json::Value> {
         use serde_json::json;
+        let read_json = |input: String| -> anyhow::Result<serde_json::Value> {
+            let contents = if input == "-" {
+                std::io::read_to_string(stdin)?
+            } else {
+                input
+            };
+            Ok(serde_json::from_str(&contents)?)
+        };
         Ok(match self {
             Self::List => json!({"type": "plan_list"}),
             Self::Set { id, revision, json, resolve } => {
-                let document: serde_json::Value = serde_json::from_str(&json)?;
+                let document = read_json(json)?;
                 json!({
                     "type": "plan_set", "id": id, "revision": revision,
                     "document": document, "resolve": resolve
+                })
+            }
+            Self::Patch { id, revision, json, show_changed, resolve } => {
+                let patch = read_json(json)?;
+                json!({
+                    "type": "plan_patch", "id": id, "revision": revision,
+                    "patch": patch, "show_changed": show_changed, "resolve": resolve
                 })
             }
             Self::Propose { id, revision, message } => {
@@ -629,10 +667,56 @@ mod claude_stop_title_tests {
         let Some(super::Command::Plan { action }) = command else {
             anyhow::bail!("expected the plan command");
         };
-        let request = action.request().expect("valid JSON");
+        let request = action.request(std::io::empty())?;
         assert_eq!(request["type"], "plan_set");
         assert_eq!(request["revision"], 7);
         assert_eq!(request["resolve"], serde_json::json!(["proposal"]));
+        Ok(())
+    }
+
+    #[test]
+    fn plan_patch_requires_a_target_and_forwards_partial_fields_and_reviews() -> anyhow::Result<()> {
+        use clap::Parser as _;
+        let parse = |args: &[&str]| super::Args::try_parse_from(args).map(|args| args.command);
+        assert!(parse(&["agentium", "plan", "patch", "--revision", "2", "--json", "{}"]).is_err());
+        assert!(parse(&["agentium", "plan", "patch", "--id", "plan", "--json", "{}"]).is_err());
+        let changes = serde_json::json!({"steps":[{"id":"dev","status":"done","reason":null}]});
+        let command = parse(&[
+            "agentium", "plan", "patch", "--id", "plan", "--revision", "2",
+            "--json", &changes.to_string(), "--resolve", "first", "--resolve", "second",
+        ])?;
+        let Some(super::Command::Plan { action }) = command else {
+            anyhow::bail!("expected the plan command");
+        };
+        assert_eq!(action.request(std::io::empty())?, serde_json::json!({
+            "type":"plan_patch","id":"plan","revision":2,"patch":changes,
+            "show_changed":false,"resolve":["first","second"]
+        }));
+        Ok(())
+    }
+
+    #[test]
+    fn plan_commands_read_json_from_stdin_only_for_a_dash() -> anyhow::Result<()> {
+        use clap::Parser as _;
+        let request = |args: &[&str], input: &str| -> anyhow::Result<serde_json::Value> {
+            let Some(super::Command::Plan { action }) = super::Args::try_parse_from(args)?.command else {
+                anyhow::bail!("expected the plan command");
+            };
+            action.request(input.as_bytes())
+        };
+        let set = ["agentium", "plan", "set", "--json", "-"];
+        let patch = [
+            "agentium", "plan", "patch", "--id", "plan", "--revision", "2",
+            "--json", "-", "--show-changed",
+        ];
+        let input = r#"{"goal":"Don't expand $path<.+>"}"#;
+        assert_eq!(request(&set, input)?["document"]["goal"], "Don't expand $path<.+>");
+        let result = request(&patch, input)?;
+        assert_eq!(result["patch"]["goal"], "Don't expand $path<.+>");
+        assert_eq!(result["show_changed"], true);
+        assert!(request(&set, "").is_err());
+        assert!(request(&patch, "{} {}").is_err());
+        assert!(request(&["agentium", "plan", "set", "--json", "{}", "--show-changed"], "").is_err());
         Ok(())
     }
 
@@ -2706,7 +2790,7 @@ fn handle_cli_request(
         return Task::ready(serde_json::json!({ "ok": false, "error": format!("{error:#}") }));
     }
 
-    if matches!(request["type"].as_str(), Some("plan_list" | "plan_set" | "plan_propose" | "plan_take")) {
+    if matches!(request["type"].as_str(), Some("plan_list" | "plan_set" | "plan_patch" | "plan_propose" | "plan_take")) {
         return app.plan_request(peer_ancestor_pids, request, cx);
     }
 
@@ -3207,7 +3291,7 @@ fn main() {
             return;
         }
         Some(Command::Plan { action }) => {
-            match action.request().and_then(cli_request) {
+            match action.request(std::io::stdin().lock()).and_then(cli_request) {
                 Ok(response) => println!("{response:#}"),
                 Err(error) => {
                     eprintln!("agentium: {error:#}");

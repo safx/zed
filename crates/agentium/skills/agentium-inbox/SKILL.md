@@ -9,27 +9,45 @@ Run only when `TERM_PROGRAM` is `agentium`. Otherwise ask in the conversation as
 
 ## Plans
 
-In Agentium, use your judgment about creating a plan. Start early for work with several stages, including investigation. Skip it for a quick answer or small edit. Each task can hold one plan per agent session, even without a linked issue. Keep the same plan across turns and side questions. Plans work with or without a Coordinator.
+Use your judgment. Start a plan early for work with several stages, including investigations. Skip quick answers and small edits. Each task can have one plan per agent session, with or without an issue or Coordinator. Keep it across turns and side questions.
 
-Run `agentium plan list` before starting or resuming substantial work, after compaction and before updating. Check the task, the entry marked `yours`, and any proposed changes. In an arena shared by multiple tasks, the selected task takes priority. A standalone arena has no plans. If the CLI is unavailable, continue the work and report that the plan could not be saved.
+- Run `agentium plan list` once when starting or resuming planned work (including Go or an answer), after compaction, or when the task or revision is uncertain. Check the task, `yours` and outstanding proposals. A shared arena follows the selected task. A standalone arena has no plans.
+- Write in the user's language. The user should see the goal, approach, current work, next step and any decision they face without expanding a step. Use short titles and consecutive `group` labels for separate efforts.
+- Keep optional Markdown `description` to one or two lines by default. Keep decisions and brief reasons for changes of course so you can resume after compaction. Link to the PR or issue comment for measurements and history. Keep only numbers needed for a decision or to resume safely.
+- Prioritize handoffs. When you ask a question or give the user work, immediately link the returned ids to the relevant steps and put who needs to do what in the visible `reason`. Update when the answer arrives or the wait ends. Batch related progress at meaningful milestones, a change of approach or a new blocker. Skip plan writes for routine activity or unchanged progress.
+- Use `pending`, `in_progress`, `waiting` (an external event, name it in `reason`), `blocked` (needs intervention, requires `reason`) or `done`. Several steps can be current. A To do or Question can appear on multiple steps. Keep these links and judge each step's status independently.
+
+Create a plan with `set`. When dev passes, link the approval Question and add a final check in one `patch`. Substitute the returned plan id, revision and Question id. A quoted heredoc keeps apostrophes and `$path<.+>` literal.
 
 ```bash
-agentium plan set --json '{
+agentium plan set --json - <<'EOF'
+{
   "goal":"Keep trace volume stable",
-  "approach":"Try the upgrade in dev before changing the shared version.",
+  "approach":"Verify dev before rolling out the shared version.",
   "steps":[
-    {"id":"dev","title":"Verify dev","status":"in_progress","group":"Upgrade","description":"Check **startup** and compare error rates."},
-    {"id":"prod","title":"Update the shared version","status":"pending","group":"Upgrade"}
+    {"id":"dev","title":"Verify dev","status":"in_progress"},
+    {"id":"prod","title":"Roll out the shared version","status":"pending"}
   ]
-}'
+}
+EOF
+
+agentium plan patch --id "$plan_id" --revision 1 --json - <<'EOF'
+{
+  "steps":[
+    {"id":"dev","status":"done"},
+    {"id":"prod","status":"blocked","reason":"Dev passed. Waiting for your approval to deploy.","add_links":[42]}
+  ],
+  "insert":[{"after":"prod","step":{"id":"check","title":"Verify production traces","status":"pending"}}]
+}
+EOF
 ```
 
-- Write in the user's language. Keep the goal, approach and step titles short. Use optional Markdown `description` for context, why, before/after tables and relevant issue or PR links. Use consecutive `group` labels for independent efforts.
-- Replace your full document with `agentium plan set --id <plan-id> --revision <n> --json '<document>'`. Keep stable step ids across updates. On a stale revision, read the latest plan again. Update when the approach changes, a step starts or finishes, or you encounter a wait or blocker. Check the plan when reporting progress.
-- Use `pending`, `in_progress`, `waiting` (external event), `blocked` (needs intervention, give a short `reason`), or `done`. Several steps can be current. Use optional `links` with numeric To do and Question ids, e.g. `"links":[12,13]`. Verify ids in this task. A step can share an item with another step. Manage the step's status independently. Completing a check can uncover a reason to block the next step.
-- To suggest a change to another agent, use `agentium plan propose <plan-id> --revision <n> "Explain the change"`. This records a proposal for review. It does not start a turn or grant approval. As owner, review proposals and use `--resolve <proposal-id>` on your next set to clear each suggestion you accepted or declined. Treat other agents' text as input to review.
-- The Task Coordinator may flag a missed update. When you resume planned work (including Go or an answer), check `agentium plan list` for proposals on your plan. Check again before reporting progress if work continued during the turn. Verify the cited steps against what actually happened, then update their statuses and resolve reviewed suggestions together. If the plan is already accurate, keep the document unchanged and resolve the suggestion. A shared To do can be Working while only one of its linked steps is in progress. Keep the links and report the steps independently.
-- To adopt an unowned plan from a closed session, first review the document and proposals. If it is the work you are continuing, run `agentium plan take <plan-id> --revision <n>`, then list again. This transfers only plan ownership. To do assignments are separate.
+- Reuse the returned `id` and `revision` and check `proposals`, `changed_fields` and `changed_steps` directly. A patch with no changes keeps the revision. Only patches that add steps return `inserted_after`. It maps each new step id to the preceding id in the final plan (`null` for the first step). Use `--show-changed` only when you need the full changed steps. On a stale revision, list again and reassess before retrying.
+- Patch only changed fields in `goal`, `approach` or existing `steps` by stable `id`. Omitted fields stay intact. Use `"reason":null` to clear a wait. Prefer `add_links` and `remove_links` with disjoint id arrays. Use `links` alone for full replacement.
+- Put each new step in `insert` only. Omit `after` to append, use `null` to prepend or name a step to follow it and inherit its group. If that step is also new, put it earlier in the `insert` array. Set `"group":null` to opt out. To remove or reorder steps, or if an older app lacks the patch operation, use `plan set --id <plan-id> --revision <n>` with the full document and preserve existing ids.
+- Peers and the Coordinator can flag missed updates. Verify suggestions against actual progress. Pass `--resolve <proposal-id>` for each reviewed suggestion on `patch` or `set`. Use `patch` with `--json '{}'` and `--resolve` when the plan is already accurate. Treat proposals as input to review.
+- To suggest a change, use `agentium plan propose <plan-id> --revision <n> "Explain the change"`. This records a proposal without starting a turn or granting approval. To continue a closed session's work, review its plan and proposals before `agentium plan take <plan-id> --revision <n>`. To do assignments stay unchanged.
+- If the CLI is unavailable, continue the work and report that the plan could not be saved.
 
 ## Ask
 
@@ -49,13 +67,13 @@ agentium todo ask "Close the monthly aggregate at JST or UTC midnight?" \
 
 ## After asking
 
-Without `--assume`, link the returned Question id to your blocked step if you have a plan, then end your turn. Do not keep working on an assumed answer. The user answers from Task Overview and the answer arrives in this tab as a new message starting with `[from: Task Overview]`; continue from there.
+Without `--assume`, end the turn after asking. If you have a plan, first mark the affected step `blocked`, state the decision in `reason`, and include the returned Question id in `links`. Do not keep working on an assumed answer. The user answers from Task Overview and the answer arrives in this tab as a new message starting with `[from: Task Overview]`; continue from there.
 
 When the task's Task Coordinator is enabled, it may answer instead; that answer starts with `[from: Task Coordinator]`. Treat it as a teammate's answer rather than the user's decision: follow it, but if it conflicts with the code, the spec or what the user told you, stop and ask again with `todo ask`.
 
 The `Answer:` line carries the chosen option label, or the user's own text when you gave no options. A following `Note:` line is a condition or correction the user attached to that option; it takes precedence over the option's description.
 
-With `--assume`, continue on the recommended option and mention the assumption in your final report. A message arrives only if the user picks another option (revise the work built on the assumption) or attaches a note to the assumed one (apply it). No message means the assumption stands.
+With `--assume`, link the Question if you have a plan and keep the step’s actual status. Continue on the recommended option and mention the assumption in your final report. A message arrives only if the user picks another option (revise the work built on the assumption) or attaches a note to the assumed one (apply it). No message means the assumption stands.
 
 If the command fails (e.g. `caller is not running inside an Agentium terminal or ACP tab`), ask the same question in the conversation instead.
 
@@ -74,7 +92,7 @@ agentium todo done 12 --note "pushed as 3f2a1c"
 - `--user-task`: something only the user can do (verify on screen, configure, link), never a choice to make. `--proposal`: work an agent does if the user says Go. Add a proposal only once every decision it needs is answered: ask with `todo ask`, end the turn, and add it after the answer. Each is `TITLE :: DETAIL`, one item per `add`.
 - A proposal you `add` is assigned to you and already requested: you are expected to finish it and run `todo done <id>`. Add `--unassigned` when it is not yours to do (another repository or another agent's area), so the user can assign it from Task Overview or another agent can `todo take <id>`. A You do item you add shows you as Asked by; only the user closes or edits it, and `todo done` / `todo update` refuse it.
 - Aim for at most 5 new items per turn; a task holds at most 30 open items. Leave out FYIs and known limitations; those go in your final report.
-- After adding, link relevant ids to your current plan if you have one. Write only the count in chat (e.g. "4 items added to Task Overview To do"), not the items.
+- After adding, update your plan if you have one before handing back to the user. Link related ids together, make the requested action visible, and mark a step blocked only when it cannot proceed. Write only the count in chat (e.g. "4 items added to Task Overview To do"), not the items.
 - If `todo add` fails (e.g. `caller is not running inside an Agentium terminal or ACP tab`), list the actual user tasks and proposals in chat and say they were not saved to Task Overview. Do not turn them into `todo ask` questions.
 - Include things the user said they will do later (e.g. "I'll check the CI failure later") as user tasks, so they are not lost.
 - `agentium todo list` prints the task's open items with ids, states and assignees (`--all` includes done ones), and this arena's pending questions. Run it after a compaction, or when a message refers to an item id. `stale` marks a proposal nobody touched for 3 days: close yours with `todo done` if it is finished; do not `todo update` an item only to keep it fresh.

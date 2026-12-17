@@ -1,4 +1,7 @@
-use std::{collections::HashSet, path::PathBuf};
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::PathBuf,
+};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use gpui::{App, Context, Task};
@@ -91,6 +94,178 @@ impl Document {
     }
 }
 
+// Serde normally treats an absent field and an explicit null alike. Only a
+// present field should replace a value, including clearing an optional one.
+fn provided<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DocumentPatch {
+    #[serde(default, deserialize_with = "provided")]
+    goal: Option<String>,
+    #[serde(default, deserialize_with = "provided")]
+    approach: Option<String>,
+    #[serde(default)]
+    steps: Vec<StepPatch>,
+    #[serde(default)]
+    insert: Vec<StepInsertion>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StepInsertion {
+    #[serde(default, deserialize_with = "provided")]
+    after: Option<Option<String>>,
+    step: serde_json::Map<String, Value>,
+}
+
+impl StepInsertion {
+    fn id(&self) -> Option<&str> {
+        self.step.get("id").and_then(Value::as_str)
+    }
+
+    fn apply(mut self, document: &mut Document, remaining: &[Self]) -> Result<()> {
+        let index = match &self.after {
+            None => document.steps.len(),
+            Some(None) => 0,
+            Some(Some(after)) => {
+                ensure!(
+                    self.id() != Some(after),
+                    "Step {after} cannot be inserted after itself."
+                );
+                let Some((index, previous)) = document
+                    .steps
+                    .iter()
+                    .enumerate()
+                    .find(|(_, step)| step.id == *after)
+                else {
+                    if remaining
+                        .iter()
+                        .any(|insertion| insertion.id() == Some(after))
+                    {
+                        bail!(
+                            "Step {after} is inserted later. Insertions run in array order. Move {after} before this insertion."
+                        );
+                    }
+                    bail!("Unknown step in insert.after: {after}");
+                };
+                // Apply the default before decoding so an explicit null opts out of the group.
+                if let Some(group) = &previous.group {
+                    self.step.entry("group").or_insert_with(|| json!(group));
+                }
+                index + 1
+            }
+        };
+        let step: Step =
+            serde_json::from_value(Value::Object(self.step)).context("Invalid inserted step")?;
+        ensure!(
+            document.step(&step.id).is_none(),
+            "Step {} already exists",
+            step.id
+        );
+        document.steps.insert(index, step);
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StepPatch {
+    id: String,
+    #[serde(default, deserialize_with = "provided")]
+    title: Option<String>,
+    #[serde(default, deserialize_with = "provided")]
+    status: Option<Status>,
+    #[serde(default, deserialize_with = "provided")]
+    group: Option<Option<String>>,
+    #[serde(default, deserialize_with = "provided")]
+    description: Option<Option<String>>,
+    #[serde(default, deserialize_with = "provided")]
+    reason: Option<Option<String>>,
+    #[serde(default, deserialize_with = "provided")]
+    links: Option<Option<Vec<u64>>>,
+    #[serde(default, deserialize_with = "provided")]
+    add_links: Option<Vec<u64>>,
+    #[serde(default, deserialize_with = "provided")]
+    remove_links: Option<Vec<u64>>,
+}
+
+impl StepPatch {
+    fn apply(self, step: &mut Step) -> Result<()> {
+        if let Some(title) = self.title {
+            step.title = title;
+        }
+        if let Some(status) = self.status {
+            step.status = status;
+        }
+        if let Some(group) = self.group {
+            step.group = group;
+        }
+        if let Some(description) = self.description {
+            step.description = description;
+        }
+        if let Some(reason) = self.reason {
+            step.reason = reason;
+        }
+        if let Some(links) = self.links {
+            ensure!(
+                self.add_links.is_none() && self.remove_links.is_none(),
+                "Step {} cannot combine links with add_links or remove_links",
+                step.id
+            );
+            step.links = links.unwrap_or_default();
+        } else {
+            let remove = self.remove_links.unwrap_or_default();
+            step.links.retain(|id| !remove.contains(id));
+            for id in self.add_links.unwrap_or_default() {
+                ensure!(
+                    !remove.contains(&id),
+                    "Step {} cannot add and remove link #{id}",
+                    step.id
+                );
+                if !step.links.contains(&id) {
+                    step.links.push(id);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl DocumentPatch {
+    fn apply(self, original: &Document) -> Result<Document> {
+        let mut document = original.clone();
+        if let Some(goal) = self.goal {
+            document.goal = goal;
+        }
+        if let Some(approach) = self.approach {
+            document.approach = approach;
+        }
+        let mut ids = HashSet::new();
+        for update in self.steps {
+            let id = &update.id;
+            ensure!(ids.insert(id.clone()), "Duplicate step id {id} in patch");
+            let step = document
+                .steps
+                .iter_mut()
+                .find(|step| &step.id == id)
+                .with_context(|| {
+                    format!("Step {id} must exist before the patch. Provide new steps in insert")
+                })?;
+            update.apply(step)?;
+        }
+        let mut insertions = self.insert.into_iter();
+        while let Some(insertion) = insertions.next() {
+            insertion.apply(&mut document, insertions.as_slice())?;
+        }
+        Ok(document)
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Suggestion {
     pub id: Uuid,
@@ -127,6 +302,16 @@ enum Command {
         #[serde(default)]
         resolve: Vec<Uuid>,
     },
+    #[serde(rename = "plan_patch")]
+    Patch {
+        id: Uuid,
+        revision: u64,
+        patch: DocumentPatch,
+        #[serde(default)]
+        show_changed: bool,
+        #[serde(default)]
+        resolve: Vec<Uuid>,
+    },
     #[serde(rename = "plan_propose")]
     Propose {
         id: Uuid,
@@ -148,6 +333,83 @@ impl Actor {
         self.session
             .as_ref()
             .context("Only a Claude Code, Codex or Codex ACP agent can own a plan")
+    }
+}
+
+struct PatchChanges {
+    fields: Vec<&'static str>,
+    step_ids: Vec<String>,
+    steps: Option<Vec<Step>>,
+    inserted_after: BTreeMap<String, Option<String>>,
+}
+
+impl PatchChanges {
+    fn between(previous: &Document, next: &Document, resolves: bool, show_changed: bool) -> Self {
+        let mut fields = Vec::new();
+        if previous.goal != next.goal {
+            fields.push("goal");
+        }
+        if previous.approach != next.approach {
+            fields.push("approach");
+        }
+        if resolves {
+            fields.push("proposals");
+        }
+        let mut step_ids = Vec::new();
+        let mut steps = show_changed.then(Vec::new);
+        let mut inserted_after = BTreeMap::new();
+        let mut preceding_id: Option<&String> = None;
+        for step in &next.steps {
+            let original = previous.step(&step.id);
+            if original != Some(step) {
+                step_ids.push(step.id.clone());
+                if original.is_none() {
+                    inserted_after.insert(step.id.clone(), preceding_id.cloned());
+                }
+                if let Some(steps) = &mut steps {
+                    steps.push(step.clone());
+                }
+            }
+            preceding_id = Some(&step.id);
+        }
+        Self {
+            fields,
+            step_ids,
+            steps,
+            inserted_after,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.fields.is_empty() && self.step_ids.is_empty()
+    }
+}
+
+struct PlanChange {
+    plan: Plan,
+    patch: Option<PatchChanges>,
+}
+
+impl PlanChange {
+    fn should_save(&self) -> bool {
+        self.patch.as_ref().is_none_or(|patch| !patch.is_empty())
+    }
+
+    fn response(&self) -> Value {
+        let plan = &self.plan;
+        let mut result =
+            json!({"ok":true,"id":plan.id,"revision":plan.revision,"proposals":plan.proposals});
+        if let Some(changes) = &self.patch {
+            result["changed_fields"] = json!(changes.fields);
+            result["changed_steps"] = json!(changes.step_ids);
+            if !changes.inserted_after.is_empty() {
+                result["inserted_after"] = json!(changes.inserted_after);
+            }
+            if let Some(steps) = &changes.steps {
+                result["steps"] = json!(steps);
+            }
+        }
+        result
     }
 }
 
@@ -219,16 +481,16 @@ impl Plans {
         command: Command,
         open: &HashSet<InboxAsker>,
         links: &HashSet<u64>,
-    ) -> Result<Plan> {
+    ) -> Result<PlanChange> {
         if let Some(error) = &self.load_error {
             bail!("{error}");
         }
         let (id, revision) = match &command {
             Command::List => bail!("Use list without a change"),
             Command::Set { id, revision, .. } => (*id, *revision),
-            Command::Propose { id, revision, .. } | Command::Take { id, revision } => {
-                (Some(*id), Some(*revision))
-            }
+            Command::Patch { id, revision, .. }
+            | Command::Propose { id, revision, .. }
+            | Command::Take { id, revision } => (Some(*id), Some(*revision)),
         };
         let already_owns = actor
             .session
@@ -252,65 +514,19 @@ impl Plans {
             );
             None
         };
-        match command {
+        let (document, resolve, show_changed) = match command {
             Command::List => bail!("Not a plan change"),
             Command::Set {
                 document, resolve, ..
+            } => (document, resolve, None),
+            Command::Patch {
+                patch,
+                resolve,
+                show_changed,
+                ..
             } => {
-                let owner = actor.owner()?;
-                document.validate()?;
-                for step in &document.steps {
-                    for link in &step.links {
-                        // An aged-out To do should not prevent the next plan update.
-                        ensure!(
-                            links.contains(link)
-                                || plan.as_ref().is_some_and(|plan| plan
-                                    .document
-                                    .step(&step.id)
-                                    .is_some_and(|old| old.links.contains(link))),
-                            "No To do or Question #{link} in this task"
-                        );
-                    }
-                }
-                if let Some(plan) = plan {
-                    ensure!(
-                        &plan.owner == owner,
-                        "Only the owner can edit this plan. Use plan propose instead"
-                    );
-                    ensure!(
-                        resolve
-                            .iter()
-                            .all(|id| plan.proposals.iter().any(|proposal| proposal.id == *id)),
-                        "Unknown proposal id"
-                    );
-                    plan.proposals
-                        .retain(|proposal| !resolve.contains(&proposal.id));
-                    plan.document = document;
-                    plan.revision += 1;
-                    plan.name.clone_from(&actor.name);
-                    Ok(plan.clone())
-                } else {
-                    ensure!(
-                        !already_owns,
-                        "You already own a plan. Run agentium plan list and supply --id and --revision"
-                    );
-                    ensure!(resolve.is_empty(), "A new plan cannot resolve proposals");
-                    self.entries.push(Plan {
-                        id: Uuid::new_v4(),
-                        task: actor.task,
-                        owner: owner.clone(),
-                        name: actor.name.clone(),
-                        revision: 1,
-                        document,
-                        proposals: Vec::new(),
-                        seen: None,
-                        collapsed: None,
-                    });
-                    self.entries
-                        .last()
-                        .cloned()
-                        .context("Could not create the plan")
-                }
+                let current = plan.as_deref().context("Plan id required")?;
+                (patch.apply(&current.document)?, resolve, Some(show_changed))
             }
             Command::Propose { message, .. } => {
                 let plan = plan.context("Plan id required")?;
@@ -331,7 +547,10 @@ impl Plans {
                         revision: plan.revision,
                     });
                 }
-                Ok(plan.clone())
+                return Ok(PlanChange {
+                    plan: plan.clone(),
+                    patch: None,
+                });
             }
             Command::Take { .. } => {
                 let owner = actor.owner()?;
@@ -345,8 +564,74 @@ impl Plans {
                 plan.name.clone_from(&actor.name);
                 plan.revision += 1;
                 plan.collapsed = None;
-                Ok(plan.clone())
+                return Ok(PlanChange {
+                    plan: plan.clone(),
+                    patch: None,
+                });
             }
+        };
+        let owner = actor.owner()?;
+        document.validate()?;
+        for step in &document.steps {
+            for link in &step.links {
+                // An aged-out To do should not prevent the next plan update.
+                ensure!(
+                    links.contains(link)
+                        || plan.as_ref().is_some_and(|plan| plan
+                            .document
+                            .step(&step.id)
+                            .is_some_and(|old| old.links.contains(link))),
+                    "No To do or Question #{link} in this task"
+                );
+            }
+        }
+        if let Some(plan) = plan {
+            ensure!(
+                &plan.owner == owner,
+                "Only the owner can edit this plan. Use plan propose instead"
+            );
+            ensure!(
+                resolve
+                    .iter()
+                    .all(|id| plan.proposals.iter().any(|proposal| proposal.id == *id)),
+                "Unknown proposal id"
+            );
+            let patch = show_changed.map(|show_changed| {
+                PatchChanges::between(&plan.document, &document, !resolve.is_empty(), show_changed)
+            });
+            if patch.as_ref().is_none_or(|patch| !patch.is_empty()) {
+                plan.proposals
+                    .retain(|proposal| !resolve.contains(&proposal.id));
+                plan.document = document;
+                plan.revision += 1;
+                plan.name.clone_from(&actor.name);
+            }
+            Ok(PlanChange {
+                plan: plan.clone(),
+                patch,
+            })
+        } else {
+            ensure!(
+                !already_owns,
+                "You already own a plan. Run agentium plan list and supply --id and --revision"
+            );
+            ensure!(resolve.is_empty(), "A new plan cannot resolve proposals");
+            self.entries.push(Plan {
+                id: Uuid::new_v4(),
+                task: actor.task,
+                owner: owner.clone(),
+                name: actor.name.clone(),
+                revision: 1,
+                document,
+                proposals: Vec::new(),
+                seen: None,
+                collapsed: None,
+            });
+            let plan = self.entries.last().context("Could not create the plan")?;
+            Ok(PlanChange {
+                plan: plan.clone(),
+                patch: None,
+            })
         }
     }
 }
@@ -457,11 +742,12 @@ impl AgentiumApp {
                     .map(|question| question.id),
             )
             .collect();
-        let plan = self.plans.change(&actor, command, &open, &links)?;
-        let result =
-            json!({"ok":true,"id":plan.id,"revision":plan.revision,"proposals":plan.proposals});
-        self.plans.save(cx);
-        cx.notify();
+        let change = self.plans.change(&actor, command, &open, &links)?;
+        let result = change.response();
+        if change.should_save() {
+            self.plans.save(cx);
+            cx.notify();
+        }
         Ok(result)
     }
 }
@@ -502,6 +788,403 @@ mod tests {
         }
     }
 
+    fn patch(plan: &Plan, changes: Value, resolve: &[Uuid]) -> Result<Command> {
+        Ok(serde_json::from_value(json!({
+            "type": "plan_patch", "id": plan.id, "revision": plan.revision,
+            "patch": changes, "resolve": resolve
+        }))?)
+    }
+
+    #[test]
+    fn patch_updates_existing_steps_by_id_in_one_revision() -> Result<()> {
+        let mut plans = Plans::default();
+        let owner = agent(Uuid::new_v4());
+        let open = HashSet::new();
+        let links = HashSet::from([10, 11, 12]);
+        let plan = plans
+            .change(&owner, set(None, document()?), &open, &links)?
+            .plan;
+        let updated = plans.change(
+            &owner,
+            patch(&plan, json!({
+                "approach":"Wait for review, then roll out",
+                "steps":[
+                    {"id":"base","status":"in_progress","reason":null,"description":null},
+                    {"id":"dev","status":"done","group":null},
+                    {"id":"monitor","title":"Review monitors","status":"blocked","reason":"Choose monitors","links":[10,13]}
+                ]
+            }), &[])?,
+            &open,
+            &HashSet::from([13]),
+        )?;
+        let result = updated.response();
+        assert_eq!(result["changed_fields"], json!(["approach"]));
+        assert_eq!(result["changed_steps"], json!(["dev", "monitor", "base"]));
+        assert!(result.get("inserted_after").is_none());
+        assert!(result.get("steps").is_none());
+        let updated = updated.plan;
+        let mut expected = document()?;
+        expected.approach = "Wait for review, then roll out".into();
+        let [dev, monitor, base, _] = expected.steps.as_mut_slice() else {
+            bail!("expected four steps");
+        };
+        dev.status = Status::Done;
+        dev.group = None;
+        monitor.title = "Review monitors".into();
+        monitor.status = Status::Blocked;
+        monitor.reason = Some("Choose monitors".into());
+        monitor.links.push(13);
+        base.status = Status::InProgress;
+        base.reason = None;
+        base.description = None;
+        assert_eq!(updated.document, expected);
+        assert_eq!(updated.revision, 2);
+
+        let next = plans
+            .change(
+                &owner,
+                patch(
+                    &updated,
+                    json!({
+                        "goal":"Verify sampling",
+                        "steps":[{"id":"dev","links":null},{"id":"monitor","links":[11]}]
+                    }),
+                    &[],
+                )?,
+                &open,
+                &links,
+            )?
+            .plan;
+        assert_eq!(next.document.goal, "Verify sampling");
+        assert!(next.document.step("dev").context("dev")?.links.is_empty());
+        assert_eq!(
+            next.document.step("monitor").context("monitor")?.links,
+            [11]
+        );
+        assert_eq!(next.revision, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn link_deltas_preserve_order_and_only_real_changes_advance_the_revision() -> Result<()> {
+        let mut plans = Plans::default();
+        let mut owner = agent(Uuid::new_v4());
+        let open = HashSet::new();
+        let links = HashSet::from([10, 11, 12, 13]);
+        let plan = plans
+            .change(&owner, set(None, document()?), &open, &links)?
+            .plan;
+        let edits = json!({"steps":[
+            {"id":"dev","add_links":[10],"remove_links":[99]},
+            {"id":"base","add_links":[12,13,10,13],"remove_links":[11,99]}
+        ]});
+        let change = plans.change(&owner, patch(&plan, edits.clone(), &[])?, &open, &links)?;
+        assert!(change.should_save());
+        assert_eq!(change.response()["changed_steps"], json!(["base"]));
+        assert_eq!(
+            change.plan.document.step("base").context("base")?.links,
+            [12, 13, 10]
+        );
+        let updated = change.plan;
+        assert_eq!(updated.revision, 2);
+
+        let retry = || patch(&updated, edits.clone(), &[]);
+        assert!(
+            plans
+                .change(&owner, patch(&plan, edits.clone(), &[])?, &open, &links)
+                .is_err()
+        );
+        assert!(
+            plans
+                .change(&agent(owner.task), retry()?, &open, &links)
+                .is_err()
+        );
+        owner.name = "Renamed agent".into();
+        let repeated = plans.change(&owner, retry()?, &open, &HashSet::new())?;
+        assert!(!repeated.should_save());
+        assert_eq!(repeated.plan.name, updated.name);
+        assert_eq!(repeated.plan.document, updated.document);
+        assert_eq!(
+            repeated.response(),
+            json!({
+                "ok":true,"id":plan.id,"revision":2,"proposals":[],"changed_fields":[],"changed_steps":[]
+            })
+        );
+
+        let goal = json!({"goal":"Verify sampling", "approach":updated.document.approach});
+        let result = plans
+            .change(&owner, patch(&updated, goal, &[])?, &open, &links)?
+            .response();
+        assert_eq!(result["revision"], 3);
+        assert_eq!(result["changed_fields"], json!(["goal"]));
+        assert_eq!(result["changed_steps"], json!([]));
+        Ok(())
+    }
+
+    #[test]
+    fn insertions_chain_and_report_complete_changed_steps_in_plan_order() -> Result<()> {
+        let mut plans = Plans::default();
+        let owner = agent(Uuid::new_v4());
+        let open = HashSet::new();
+        let links = HashSet::from([10, 11, 12]);
+        let plan = plans
+            .change(&owner, set(None, document()?), &open, &links)?
+            .plan;
+        let command = serde_json::from_value(json!({
+            "type":"plan_patch","id":plan.id,"revision":1,"show_changed":true,
+            "patch":{
+                "steps":[{"id":"dev","status":"done"}],
+                "insert":[
+                    {"after":"dev","step":{"id":"verify","title":"Verify","status":"waiting","links":[11]}},
+                    {"after":"verify","step":{"id":"report","title":"Report","status":"pending"}},
+                    {"after":"verify","step":{"id":"notes","title":"Notes","status":"pending","group":null}},
+                    {"after":"monitor","step":{"id":"review","title":"Review","status":"pending","group":"Review"}},
+                    {"step":{"id":"close","title":"Close","status":"pending"}},
+                    {"after":null,"step":{"id":"start","title":"Start","status":"done"}}
+                ]
+            }
+        }))?;
+        let change = plans.change(&owner, command, &open, &links)?;
+        let document = &change.plan.document;
+        assert_eq!(
+            document
+                .steps
+                .iter()
+                .map(|step| step.id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "start", "dev", "verify", "notes", "report", "monitor", "review", "base", "sample",
+                "close"
+            ]
+        );
+        for id in ["verify", "report"] {
+            assert_eq!(
+                document
+                    .step(id)
+                    .context("inherited group")?
+                    .group
+                    .as_deref(),
+                Some("Tracer")
+            );
+        }
+        assert_eq!(document.step("notes").context("notes")?.group, None);
+        assert_eq!(
+            document.step("review").context("review")?.group.as_deref(),
+            Some("Review")
+        );
+        let result = change.response();
+        assert_eq!(result["revision"], 2);
+        assert_eq!(result["changed_fields"], json!([]));
+        let changed = [
+            "start", "dev", "verify", "notes", "report", "review", "close",
+        ];
+        assert_eq!(result["changed_steps"], json!(changed));
+        assert_eq!(
+            result["inserted_after"],
+            json!({
+                "start": null,
+                "verify": "dev",
+                "notes": "verify",
+                "report": "notes",
+                "review": "monitor",
+                "close": "sample"
+            })
+        );
+        assert_eq!(result["steps"], json!(changed.map(|id| document.step(id))));
+        assert_eq!(
+            result["steps"][2],
+            json!({
+                "id":"verify","title":"Verify","status":"waiting","links":[11],"group":"Tracer"
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn insertions_report_positions_without_requiring_full_steps() -> Result<()> {
+        let mut plans = Plans::default();
+        let owner = agent(Uuid::new_v4());
+        let open = HashSet::new();
+        let links = HashSet::from([10, 11, 12]);
+        let plan = plans
+            .change(&owner, set(None, document()?), &open, &links)?
+            .plan;
+        let insert = json!({"insert":[
+            {"step":{"id":"report","title":"Report","status":"pending"}},
+            {"after":null,"step":{"id":"start","title":"Start","status":"done"}}
+        ]});
+        let change = plans.change(&owner, patch(&plan, insert, &[])?, &open, &links)?;
+        let result = change.response();
+        assert_eq!(result["changed_steps"], json!(["start", "report"]));
+        assert_eq!(
+            result["inserted_after"],
+            json!({"start":null, "report":"sample"})
+        );
+        assert!(result.get("steps").is_none());
+
+        let update = serde_json::from_value(json!({
+            "type":"plan_patch","id":plan.id,"revision":change.plan.revision,"show_changed":true,
+            "patch":{"steps":[{"id":"report","status":"done"}]}
+        }))?;
+        let result = plans.change(&owner, update, &open, &links)?.response();
+        assert_eq!(result["changed_steps"], json!(["report"]));
+        assert!(result.get("inserted_after").is_none());
+        assert_eq!(
+            result["steps"],
+            json!([{"id":"report","title":"Report","status":"done"}])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn insert_after_distinguishes_forward_self_and_missing_references() -> Result<()> {
+        let original = document()?;
+        for (after, message) in [
+            (
+                "t9",
+                "Step t9 is inserted later. Insertions run in array order. Move t9 before this insertion.",
+            ),
+            ("t7", "Step t7 cannot be inserted after itself."),
+            ("missing", "Unknown step in insert.after: missing"),
+        ] {
+            let patch: DocumentPatch = serde_json::from_value(json!({"insert":[
+                {"after":after,"step":{"id":"t7","title":"Report","status":"pending"}},
+                {"step":{"id":"t8","title":"Review","status":"pending"}},
+                {"step":{"id":"t9","title":"Verify","status":"pending"}}
+            ]}))?;
+            let error = patch
+                .apply(&original)
+                .err()
+                .context("expected invalid insert.after")?;
+            assert_eq!(error.to_string(), message);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_patches_leave_the_whole_plan_and_proposals_intact() -> Result<()> {
+        let mut plans = Plans::default();
+        let owner = agent(Uuid::new_v4());
+        let peer = agent(owner.task);
+        let open = HashSet::new();
+        let links = HashSet::from([10, 11, 12]);
+        let plan = plans
+            .change(&owner, set(None, document()?), &open, &links)?
+            .plan;
+        let proposed = plans
+            .change(
+                &peer,
+                Command::Propose {
+                    id: plan.id,
+                    revision: 1,
+                    message: "Verify dev".into(),
+                },
+                &open,
+                &links,
+            )?
+            .plan;
+        let proposal = proposed.proposals.first().context("proposal")?.id;
+        let update = json!({"steps":[{"id":"dev","status":"done"}]});
+        for other in [&peer, &agent(Uuid::new_v4())] {
+            assert!(
+                plans
+                    .change(
+                        other,
+                        patch(&plan, update.clone(), &[proposal])?,
+                        &open,
+                        &links
+                    )
+                    .is_err()
+            );
+        }
+        for invalid in [
+            json!({"steps":[{"id":"dev","status":"done"},{"id":"missing","status":"done"}]}),
+            json!({"steps":[{"id":"dev","status":"done"},{"id":"dev","title":"Again"}]}),
+            json!({"steps":[{"id":"base","reason":null}]}),
+            json!({"steps":[{"id":"dev","links":[13]}]}),
+            json!({"steps":[{"id":"dev","links":[10,10]}]}),
+            json!({"steps":[{"id":"dev","links":null,"add_links":[]}]}),
+            json!({"steps":[{"id":"dev","links":[10],"remove_links":[]}]}),
+            json!({"steps":[{"id":"dev","add_links":[11,10],"remove_links":[11]}]}),
+            json!({"steps":[{"id":"dev","add_links":[13]}]}),
+            json!({"insert":[{"step":{"id":"dev","title":"Again","status":"pending"}}]}),
+            json!({"insert":[{"step":{"id":"new","title":"New","status":"pending","links":[13]}}]}),
+            json!({"insert":[{"step":{"id":"new","title":"New","status":"blocked"}}]}),
+            json!({"insert":[{"step":{"id":"new","title":"New"}}]}),
+            json!({"steps":[{"id":"new","status":"done"}],
+                   "insert":[{"step":{"id":"new","title":"New","status":"pending"}}]}),
+            json!({"insert":[
+                {"after":"later","step":{"id":"new","title":"New","status":"pending"}},
+                {"step":{"id":"later","title":"Later","status":"pending"}}
+            ]}),
+            json!({"steps":[{"id":"dev","status":"done"}],"insert":[
+                {"step":{"id":"new","title":"New","status":"pending"}},
+                {"step":{"id":"new","title":"Duplicate","status":"pending"}}
+            ]}),
+            json!({"steps":[{"id":"dev","title":" "}]}),
+            json!({"goal":""}),
+        ] {
+            assert!(
+                plans
+                    .change(&owner, patch(&plan, invalid, &[proposal])?, &open, &links)
+                    .is_err()
+            );
+        }
+        for malformed in [
+            json!({"steps":[{"status":"done"}]}),
+            json!({"steps":[{"id":"dev","status":null}]}),
+            json!({"steps":[{"id":"dev","title":null}]}),
+            json!({"steps":[{"id":"dev","link":[12]}]}),
+            json!({"steps":[{"id":"dev","add_links":null}]}),
+            json!({"insert":[{"after":42,"step":{}}]}),
+            json!({"approach":null}),
+            json!({"other":true}),
+        ] {
+            assert!(patch(&plan, malformed, &[]).is_err());
+        }
+        assert!(
+            plans
+                .change(
+                    &owner,
+                    patch(&plan, update.clone(), &[Uuid::new_v4()])?,
+                    &open,
+                    &links
+                )
+                .is_err()
+        );
+        let current = plans.entries.first().context("plan")?;
+        assert_eq!(current.document, plan.document);
+        assert_eq!(current.revision, plan.revision);
+        assert_eq!(
+            current.proposals.first().context("still pending")?.id,
+            proposal
+        );
+
+        let updated = plans
+            .change(&owner, patch(&plan, update.clone(), &[])?, &open, &links)?
+            .plan;
+        assert_eq!(updated.proposals.len(), 1);
+        assert!(
+            plans
+                .change(&owner, patch(&plan, update, &[proposal])?, &open, &links)
+                .is_err()
+        );
+        let resolved = plans.change(
+            &owner,
+            patch(&updated, json!({}), &[proposal])?,
+            &open,
+            &links,
+        )?;
+        assert!(resolved.should_save());
+        assert_eq!(resolved.response()["changed_fields"], json!(["proposals"]));
+        assert_eq!(resolved.response()["changed_steps"], json!([]));
+        let resolved = resolved.plan;
+        assert_eq!(resolved.document, updated.document);
+        assert!(resolved.proposals.is_empty());
+        assert_eq!(resolved.revision, 3);
+        Ok(())
+    }
+
     #[test]
     fn only_the_owner_can_accept_or_dismiss_proposals() -> Result<()> {
         let mut plans = Plans::default();
@@ -518,13 +1201,17 @@ mod tests {
         };
         let links = HashSet::from([10, 11, 12]);
         let open = HashSet::from([author.owner()?.clone()]);
-        let plan = plans.change(&author, set(None, document()?), &open, &links)?;
+        let plan = plans
+            .change(&author, set(None, document()?), &open, &links)?
+            .plan;
         assert!(
             plans
                 .change(&author, set(None, document()?), &open, &links)
                 .is_err()
         );
-        let second = plans.change(&peer, set(None, document()?), &open, &links)?;
+        let second = plans
+            .change(&peer, set(None, document()?), &open, &links)?
+            .plan;
         assert_ne!(plan.id, second.id);
         for actor in [&coordinator, &peer] {
             assert!(
@@ -537,12 +1224,13 @@ mod tests {
                 revision: 1,
                 message: "Verify SLOs".into(),
             };
-            let proposed = plans.change(actor, suggest(), &open, &links)?;
+            let proposed = plans.change(actor, suggest(), &open, &links)?.plan;
             assert_eq!(proposed.document, plan.document);
             assert_eq!(proposed.revision, 1);
             assert_eq!(
                 plans
                     .change(actor, suggest(), &open, &links)?
+                    .plan
                     .proposals
                     .len(),
                 proposed.proposals.len()
@@ -553,17 +1241,19 @@ mod tests {
         let proposal = original.proposals.first().context("proposal")?.id;
         let mut update = document()?;
         update.approach = "Start in dev and verify SLOs".into();
-        let reviewed = plans.change(
-            &author,
-            Command::Set {
-                id: Some(plan.id),
-                revision: Some(1),
-                document: update.clone(),
-                resolve: vec![proposal],
-            },
-            &open,
-            &links,
-        )?;
+        let reviewed = plans
+            .change(
+                &author,
+                Command::Set {
+                    id: Some(plan.id),
+                    revision: Some(1),
+                    document: update.clone(),
+                    resolve: vec![proposal],
+                },
+                &open,
+                &links,
+            )?
+            .plan;
         assert_eq!(reviewed.document, update);
         assert_eq!(reviewed.proposals.len(), 1);
         assert!(
@@ -582,7 +1272,9 @@ mod tests {
         let other = agent(task);
         let links = HashSet::from([10, 11, 12]);
         let open = HashSet::from([author.owner()?.clone()]);
-        let plan = plans.change(&author, set(None, document()?), &open, &links)?;
+        let plan = plans
+            .change(&author, set(None, document()?), &open, &links)?
+            .plan;
         assert!(plans.for_owner(task, other.owner()?).is_none());
         assert!(plans.for_owner(Uuid::new_v4(), author.owner()?).is_none());
         let take = |revision| Command::Take {
@@ -597,7 +1289,7 @@ mod tests {
                 .is_err()
         );
         assert!(plans.change(&other, take(0), &closed, &links).is_err());
-        let adopted = plans.change(&other, take(1), &closed, &links)?;
+        let adopted = plans.change(&other, take(1), &closed, &links)?.plan;
         assert!(plans.for_owner(task, author.owner()?).is_none());
         assert_eq!(
             plans.for_owner(task, other.owner()?).map(|plan| plan.id),
@@ -635,13 +1327,17 @@ mod tests {
                 .change(&actor, set(None, invalid), &open, &links)
                 .is_err()
         );
-        let plan = plans.change(&actor, set(None, document()?), &open, &links)?;
-        let updated = plans.change(
-            &actor,
-            set(Some(&plan), document()?),
-            &open,
-            &HashSet::new(),
-        )?;
+        let plan = plans
+            .change(&actor, set(None, document()?), &open, &links)?
+            .plan;
+        let updated = plans
+            .change(
+                &actor,
+                set(Some(&plan), document()?),
+                &open,
+                &HashSet::new(),
+            )?
+            .plan;
         assert_eq!(
             updated
                 .document
@@ -672,7 +1368,8 @@ mod tests {
                 &open,
                 &links,
             )
-            .expect("create");
+            .expect("create")
+            .plan;
         plans
             .change(
                 &agent(owner.task),

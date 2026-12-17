@@ -288,13 +288,52 @@ Run these commands in an Agentium agent tab with a task. They use the running ap
 
 ```bash
 agentium plan list
-agentium plan set --json '{"goal":"Verify the upgrade","approach":"Try dev first","steps":[{"id":"dev","title":"Check dev","status":"in_progress"}]}'
-agentium plan set --id <plan-id> --revision 1 --json '{"goal":"Verify the upgrade","approach":"Try dev first","steps":[{"id":"dev","title":"Check dev","status":"done"},{"id":"rollout","title":"Roll out","status":"blocked","reason":"Review monitoring changes","links":[42]}]}'
-agentium plan propose <plan-id> --revision 2 "Check alert coverage first"
-agentium plan take <plan-id> --revision 2
+agentium plan set --json - <<'EOF'
+{
+  "goal":"Verify the upgrade",
+  "approach":"Try dev first",
+  "steps":[
+    {"id":"dev","title":"Check dev","status":"in_progress","group":"Upgrade"},
+    {"id":"rollout","title":"Roll out","status":"pending","group":"Upgrade"}
+  ]
+}
+EOF
+agentium plan patch --id "$plan_id" --revision 1 --json - <<'EOF'
+{
+  "steps":[
+    {"id":"dev","status":"done"},
+    {"id":"rollout","status":"blocked","reason":"Waiting for your approval to deploy","add_links":[42]}
+  ],
+  "insert":[
+    {"after":"rollout","step":{"id":"verify","title":"Check production","status":"pending"}},
+    {"after":"verify","step":{"id":"report","title":"Report results","status":"pending","group":null}}
+  ]
+}
+EOF
+agentium plan patch --id "$plan_id" --revision 2 --json - <<'EOF'
+{"steps":[{"id":"rollout","status":"in_progress","reason":null}]}
+EOF
+agentium plan propose <plan-id> --revision 3 "Check alert coverage first"
+agentium plan take <plan-id> --revision 3
 ```
 
-Use the ids and revision returned by `list`. Supply the full document for each update and keep step ids stable. A step requires `id`, `title` and `status` (one of `pending`, `in_progress`, `waiting`, `blocked`, `done`). Supply `reason` for blocked steps. Other optional fields are `group`, Markdown `description` and `links` (numeric Question and To do ids in this task). Resolve a proposal by including `--resolve <proposal-id>` with the owner's next update. This flag is repeatable. Review a closed plan before using `take`. Its To do assignments are unchanged.
+Use `set` to create a plan. Each step needs a stable `id`, a `title` and a `status` (`pending`, `in_progress`, `waiting`, `blocked` or `done`). A blocked step requires a `reason`. Optional fields include `group`, Markdown `description` and `links` to numeric Question and To do ids in this task. In the example, replace `$plan_id` with the returned id and 42 with the actual Question id.
+
+Both `set` and `patch` accept inline JSON or `--json -` for standard input. Quoting the heredoc delimiter preserves apostrophes and literal strings such as `$path<.+>`.
+
+Use `patch` for routine updates. Omitted fields stay unchanged. A patch is atomic and checks the supplied revision even if nothing changes.
+
+- Update `goal`, `approach` or existing `steps` by id. Each step can appear once in `steps`. Use `null` to clear a group, description, reason or links.
+- Use `add_links` and `remove_links` on a step to change individual links. Adding an existing link or removing an absent one has no effect. New links must belong to this task. The same id cannot appear in both arrays. To replace all links on a step, supply `links` alone.
+- Add complete new steps in `insert`. Omit `after` to append, use `"after":null` to prepend, or specify a step id to insert immediately after it. Agentium processes insertions in array order. When `after` names another new step, put that step earlier in `insert`. A step cannot refer to itself. A new step inherits the named step’s group unless you supply its own `group` or explicitly clear it with `null`. New ids must be unique and cannot also appear in `steps` in the same patch. To remove or reorder steps, use `plan set --id <plan-id> --revision <n> --json -` with the complete document.
+
+A successful patch reports `changed_fields` (any of `goal`, `approach` and `proposals`) and `changed_steps` (updated or inserted ids in final plan order). The revision advances once for any change, including resolving proposals. If both arrays are empty, the revision stays the same.
+
+Whenever a patch adds steps, `inserted_after` maps each new step id to its immediate predecessor in the final plan (`null` for the first step). The first patch above returns `"inserted_after":{"verify":"rollout","report":"verify"}`.
+
+Use `--show-changed` to receive the complete changed steps in `steps`. A patch without insertions always omits `inserted_after`, even with `--show-changed`.
+
+Reuse the id, revision and pending proposals returned by a successful write. Run `list` on resume, after compaction or on a revision conflict before retrying. Resolve reviewed proposals by repeating `--resolve <proposal-id>` on `patch` or `set`. Use `--json '{}'` with `patch` when only resolving proposals. Review a closed plan before using `take`. Its To do assignments are unchanged.
 
 ### `agentium task`
 
