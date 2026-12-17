@@ -326,6 +326,12 @@ pub(crate) enum OpenAsk {
 }
 
 impl OpenAsk {
+    fn id(&self) -> u64 {
+        match self {
+            Self::UserTask { id, .. } | Self::Question { id, .. } => *id,
+        }
+    }
+
     fn describe(&self) -> String {
         match self {
             OpenAsk::UserTask { id, title } => format!("#{id} You do: {title}"),
@@ -2135,12 +2141,30 @@ impl InboxTodoView {
             )
             .when(!asks.is_empty(), |d| {
                 d.child(
-                    v_flex()
+                    h_flex()
+                        .flex_wrap()
+                        .gap_x_2()
                         .min_w_0()
                         .text_xs()
                         .text_color(status_colors.warning)
-                        .child("Still open from the agent that proposed this:")
-                        .children(asks.iter().map(|ask| div().min_w_0().child(ask.describe()))),
+                        .child(
+                            div()
+                                .id("open-asks-label")
+                                .flex_none()
+                                .tooltip(ui::Tooltip::text(
+                                    "Open requests from the agent that proposed this item",
+                                ))
+                                .child("Still open"),
+                        )
+                        .children(asks.iter().map(|ask| {
+                            let id = ask.id();
+                            div()
+                                .id(("open-ask", id))
+                                .debug_selector(|| format!("todo-open-ask-{todo_id}-{id}"))
+                                .flex_none()
+                                .tooltip(ui::Tooltip::text(ask.describe()))
+                                .child(format!("#{id}"))
+                        })),
                 )
             })
             .child(self.render_assignees(item, cx))
@@ -3712,6 +3736,40 @@ mod tests {
         };
         let (view, cx) = cx.add_window_view(|window, cx| InboxTodoView::new(todos.clone(), scope, window, cx));
         (todos, go_id, done_id, view, cx)
+    }
+
+    #[gpui::test]
+    async fn open_requests_share_a_line_and_wrap_between_numbers(cx: &mut TestAppContext) {
+        let (todos, proposal, user_task, view, cx) = scoped_view(cx);
+        todos.update(cx, |todos, cx| {
+            for id in [proposal, user_task] {
+                todos.item_mut(id).expect("item").created_by = TodoCreator::Session {
+                    asker: claude("s1"),
+                };
+            }
+            cx.notify();
+        });
+        view.update(cx, |view, cx| {
+            let questions = (2201..=2220)
+                .map(|id| PendingQuestion {
+                    id,
+                    asker: claude("s1"),
+                    question: "Which branch should receive the changes before approval?".into(),
+                })
+                .collect();
+            view.set_pending_questions(questions, cx);
+        });
+        cx.simulate_resize(gpui::size(gpui::px(360.), gpui::px(600.)));
+        cx.run_until_parked();
+
+        let task = cx.debug_bounds("todo-open-ask-1-2").expect("You do number");
+        let first = cx.debug_bounds("todo-open-ask-1-2201").expect("first question");
+        let last = cx.debug_bounds("todo-open-ask-1-2220").expect("last question");
+        assert_eq!(task.top(), first.top());
+        assert!(task.right() < first.left());
+        assert!(first.size.width < gpui::px(60.));
+        assert!(last.top() > first.top());
+        assert_eq!(last.size.height, first.size.height);
     }
 
     #[gpui::test]
