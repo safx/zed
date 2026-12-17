@@ -128,9 +128,54 @@ impl PlanLinks {
 pub(crate) struct OverviewPlans {
     pub scroll: ScrollHandle,
     pub links: PlanLinks,
+    previous_items: HashMap<u64, ScrollAnchor>,
     expanded: HashSet<StepKey>,
     markdown: HashMap<StepKey, Entity<Markdown>>,
     baseline: HashMap<Uuid, Document>,
+    show_archived: bool,
+    archive_error: Option<(Uuid, String)>,
+}
+
+impl OverviewPlans {
+    fn begin_render(&mut self) {
+        self.links.steps.clear();
+        // A click can reveal a folded target on the next frame. Reuse its anchor
+        // without keeping questions from a now-hidden plan in the overview.
+        self.previous_items = std::mem::take(&mut self.links.items);
+    }
+
+    fn archive_toggle(&self, count: usize, view: WeakEntity<TaskOverview>) -> AnyElement {
+        let arrow = crate::inbox_todo_view::fold_arrow(self.show_archived);
+        h_flex()
+            .flex_shrink_0()
+            .justify_center()
+            .debug_selector(|| "archived-plans-toggle".into())
+            .child(
+                Button::new("archived-plans", format!("{arrow} Archived · {count}")).on_click(
+                    move |_, _, cx| {
+                        if let Some(view) = view.upgrade() {
+                            view.update(cx, |overview, cx| {
+                                overview.plans.show_archived = !overview.plans.show_archived;
+                                cx.notify();
+                            });
+                        }
+                    },
+                ),
+            )
+            .into_any_element()
+    }
+
+    pub(crate) fn item_anchor(&mut self, id: u64) -> ScrollAnchor {
+        self.links
+            .items
+            .entry(id)
+            .or_insert_with(|| {
+                self.previous_items
+                    .remove(&id)
+                    .unwrap_or_else(|| ScrollAnchor::for_handle(self.scroll.clone()))
+            })
+            .clone()
+    }
 }
 
 impl Status {
@@ -354,11 +399,19 @@ impl AgentiumApp {
                     .into_any_element(),
             );
         }
+        let state = &mut overview.plans;
+        state.begin_render();
+        let archived_count = self
+            .plans
+            .for_task(task, true)
+            .filter(|plan| plan.archived)
+            .count();
+        if archived_count == 0 {
+            state.show_archived = false;
+        }
         let mut plans: Vec<_> = self
             .plans
-            .entries
-            .iter()
-            .filter(|plan| plan.task == task)
+            .for_task(task, state.show_archived)
             .map(|plan| {
                 let tab = self
                     .tab_for_asker(&plan.owner, cx)
@@ -369,27 +422,41 @@ impl AgentiumApp {
                 (plan.clone(), name)
             })
             .collect();
-        plans.sort_by_key(|(_, name)| name.is_none());
-        let state = &mut overview.plans;
-        state.links.steps.clear();
-        if plans.is_empty() {
+        plans.sort_by_key(|(plan, name)| (plan.archived, name.is_none()));
+        if plans.is_empty() && archived_count == 0 {
             return elements;
         }
         elements.push(crate::overview_section_header("Plans", &colors).into_any_element());
         let style = QuestionTextStyles::new(window, cx);
+        let mut archived_heading =
+            (archived_count > 0).then(|| state.archive_toggle(archived_count, view.downgrade()));
         for (plan, name) in plans {
+            if plan.archived {
+                elements.extend(archived_heading.take());
+            }
             let id = plan.id;
             let closed = name.is_none();
-            let collapsed = plan.collapsed.unwrap_or(closed);
+            let collapsed = plan.collapsed.unwrap_or(closed || plan.archived);
             let name = name.unwrap_or_else(|| format!("{} (closed)", plan.name));
             let card = PlanCard {
                 plan: &plan,
                 name: &name,
+                restore_conflict: if plan.archived {
+                    self.plans
+                        .active_for_owner(task, &plan.owner)
+                        .map(|active| active.document.goal.as_str())
+                } else {
+                    None
+                },
                 collapsed,
                 links: plan_links(&plan.document, |id| self.plan_item(task, id, cx)),
                 view: view.downgrade(),
                 style: &style,
             };
+            let owner = plan.owner.clone();
+            let revision = plan.revision;
+            let archive = !plan.archived;
+            let overview = view.downgrade();
             let mut element = card.render(
                 state,
                 cx.listener(move |this, _, _, cx| {
@@ -399,11 +466,26 @@ impl AgentiumApp {
                         cx.notify();
                     }
                 }),
+                cx.listener(move |this, _, _, cx| {
+                    let error = match this.plans.set_archived(task, id, revision, &owner, archive) {
+                        Ok(_) => {
+                            this.save_plan_view(cx);
+                            None
+                        }
+                        Err(error) => Some((id, error.to_string())),
+                    };
+                    if let Some(view) = overview.upgrade() {
+                        view.update(cx, |view, cx| {
+                            view.plans.archive_error = error;
+                            cx.notify();
+                        });
+                    }
+                    cx.notify();
+                }),
                 cx,
             );
             if !collapsed && plan.seen.as_ref() != Some(&plan.document) {
                 let app = cx.weak_entity();
-                let revision = plan.revision;
                 element = element.on_children_prepainted(move |bounds, window, cx| {
                     if window.is_window_active()
                         && bounds
@@ -430,6 +512,7 @@ impl AgentiumApp {
             }
             elements.push(element.into_any_element());
         }
+        elements.extend(archived_heading);
         elements
     }
 
@@ -451,6 +534,7 @@ impl AgentiumApp {
 struct PlanCard<'a> {
     plan: &'a Plan,
     name: &'a str,
+    restore_conflict: Option<&'a str>,
     collapsed: bool,
     links: HashMap<u64, PlanLink<'a>>,
     view: WeakEntity<TaskOverview>,
@@ -462,6 +546,7 @@ impl PlanCard<'_> {
         &self,
         state: &mut OverviewPlans,
         toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+        archive: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
         cx: &mut App,
     ) -> Div {
         let plan = self.plan;
@@ -479,7 +564,16 @@ impl PlanCard<'_> {
             .entry(id)
             .or_insert_with(|| plan.seen.clone().unwrap_or_else(|| document.clone()))
             .clone();
-        let changed = before != *document;
+        let changed = !plan.archived && before != *document;
+        let action = if plan.archived {
+            "Unarchive"
+        } else {
+            "Archive"
+        };
+        let tooltip = match self.restore_conflict {
+            Some(goal) => format!("Archive “{goal}” before restoring this plan"),
+            None => format!("{action} this plan"),
+        };
         let mut card = v_flex()
             .min_w_0()
             .flex_shrink_0()
@@ -492,41 +586,62 @@ impl PlanCard<'_> {
             .child(
                 h_flex()
                     .gap_1()
-                    .id(SharedString::from(format!("plan-{id}")))
-                    .cursor_pointer()
-                    .hover(|row| row.bg(colors.element_hover))
-                    .debug_selector(|| format!("plan-heading-{id}"))
-                    .on_click(toggle)
                     .child(
-                        Icon::new(if collapsed {
-                            IconName::ChevronRight
-                        } else {
-                            IconName::ChevronDown
-                        })
-                        .size(IconSize::Small),
-                    )
-                    .child(
-                        div()
+                        h_flex()
                             .flex_1()
                             .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(self.name.to_owned()),
+                            .gap_1()
+                            .id(SharedString::from(format!("plan-{id}")))
+                            .cursor_pointer()
+                            .hover(|row| row.bg(colors.element_hover))
+                            .debug_selector(|| format!("plan-heading-{id}"))
+                            .on_click(toggle)
+                            .child(
+                                Icon::new(if collapsed {
+                                    IconName::ChevronRight
+                                } else {
+                                    IconName::ChevronDown
+                                })
+                                .size(IconSize::Small),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(self.name.to_owned()),
+                            )
+                            .when(changed, |row| {
+                                row.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(colors.text_accent)
+                                        .child("Updated"),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(colors.text_muted)
+                                    .child(format!("{done}/{}", document.steps.len())),
+                            ),
                     )
-                    .when(changed, |row| {
-                        row.child(
-                            div()
-                                .text_xs()
-                                .text_color(colors.text_accent)
-                                .child("Updated"),
-                        )
-                    })
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(colors.text_muted)
-                            .child(format!("{done}/{}", document.steps.len())),
+                            .flex_none()
+                            .debug_selector(|| format!("plan-archive-{id}"))
+                            .child(
+                                Button::new(
+                                    SharedString::from(format!("plan-archive-{id}")),
+                                    action,
+                                )
+                                .label_size(LabelSize::Small)
+                                .disabled(self.restore_conflict.is_some())
+                                .tooltip(Tooltip::text(tooltip))
+                                .on_click(archive),
+                            ),
                     ),
             )
             .child(
@@ -536,6 +651,19 @@ impl PlanCard<'_> {
                     .when(collapsed, |row| row.truncate())
                     .child(document.goal.clone()),
             );
+        if let Some((error_id, message)) = &state.archive_error
+            && *error_id == id
+        {
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().status().error)
+                    .child(message.clone()),
+            );
+        }
+        if plan.archived && collapsed {
+            return card;
+        }
         if !collapsed {
             card = card.child(
                 div()
@@ -729,18 +857,15 @@ impl PlanCard<'_> {
                 }
                 continue;
             };
-            let target = state
-                .links
-                .items
-                .entry(id)
-                .or_insert_with(|| ScrollAnchor::for_handle(state.scroll.clone()))
-                .clone();
-            state.links.steps.entry(id).or_default().push(Backlink {
-                key: key.clone(),
-                title: format!("{owner} · {}", step.title),
-                status: step.status,
-                anchor: anchor.clone(),
-            });
+            let target = state.item_anchor(id);
+            if !plan.archived {
+                state.links.steps.entry(id).or_default().push(Backlink {
+                    key: key.clone(),
+                    title: format!("{owner} · {}", step.title),
+                    status: step.status,
+                    anchor: anchor.clone(),
+                });
+            }
             if folded || (collapsed && !item.state.needs_user()) {
                 continue;
             }
@@ -841,8 +966,8 @@ mod tests {
     };
     use crate::InboxAsker;
     use gpui::{
-        AppContext as _, Context, Entity, FontWeight, IntoElement, Modifiers, Render, Styled,
-        Subscription, TestAppContext, VisualTestContext, WeakEntity, Window, px,
+        AppContext as _, Context, Entity, FontWeight, IntoElement, Modifiers, ParentElement as _,
+        Render, Styled, Subscription, TestAppContext, VisualTestContext, WeakEntity, Window, px,
     };
     use ui::{Color, IconName};
     use uuid::Uuid;
@@ -924,6 +1049,7 @@ mod tests {
 
     struct Example {
         plan: Plan,
+        restore_conflict: bool,
         view: Entity<TaskOverview>,
         _subscription: Subscription,
     }
@@ -933,7 +1059,8 @@ mod tests {
             let style = QuestionTextStyles::new(window, cx);
             let card = PlanCard {
                 name: "Claude",
-                collapsed: self.plan.collapsed.unwrap_or_default(),
+                restore_conflict: self.restore_conflict.then_some("Next plan"),
+                collapsed: self.plan.collapsed.unwrap_or(self.plan.archived),
                 plan: &self.plan,
                 links: plan_links(&self.plan.document, |id| {
                     Some(ItemLabel {
@@ -949,12 +1076,25 @@ mod tests {
                 style: &style,
             };
             let toggle = cx.listener(|this, _, _, cx| {
-                this.plan.collapsed = Some(!this.plan.collapsed.unwrap_or_default());
+                this.plan.collapsed = Some(!this.plan.collapsed.unwrap_or(this.plan.archived));
                 cx.notify();
             });
-            self.view.update(cx, |view, cx| {
-                view.plans.links.steps.clear();
-                card.render(&mut view.plans, toggle, cx).w(px(360.))
+            let archive = cx.listener(|this, _, _, cx| {
+                this.plan.archived = !this.plan.archived;
+                cx.notify();
+            });
+            let view = self.view.downgrade();
+            self.view.update(cx, |overview, cx| {
+                let state = &mut overview.plans;
+                state.begin_render();
+                let mut column = ui::v_flex().w(px(360.));
+                if self.plan.archived {
+                    column = column.child(state.archive_toggle(1, view));
+                    if !state.show_archived {
+                        return column;
+                    }
+                }
+                column.child(card.render(state, toggle, archive, cx))
             })
         }
     }
@@ -978,6 +1118,7 @@ mod tests {
             name: "Claude".into(),
             revision: 1,
             proposals: Vec::new(),
+            archived: false,
             seen: None,
             collapsed: None,
             document: serde_json::from_value(serde_json::json!({
@@ -997,6 +1138,7 @@ mod tests {
         });
         cx.add_window_view(|_, cx| Example {
             plan,
+            restore_conflict: false,
             _subscription: cx.observe(&view, |_, _, cx| cx.notify()),
             view,
         })
@@ -1006,6 +1148,55 @@ mod tests {
         let arrow = cx.debug_bounds(selector).expect("step disclosure");
         cx.simulate_click(arrow.center(), Modifiers::none());
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn archived_plans_can_be_reviewed_and_restored_without_active_backlinks(
+        cx: &mut TestAppContext,
+    ) {
+        let (example, cx) = open_plan(
+            cx,
+            serde_json::json!([
+                {"id":"build","status":"waiting","title":"Waiting for CI","links":[11]}
+            ]),
+        );
+        cx.run_until_parked();
+        let archive = "plan-archive-00000000-0000-0000-0000-000000000000";
+        let heading = "plan-heading-00000000-0000-0000-0000-000000000000";
+        assert!(cx.debug_bounds("archived-plans-toggle").is_none());
+        assert!(cx.debug_bounds("plan-full-build-11").is_some());
+        toggle_step(cx, archive);
+        assert!(cx.debug_bounds(heading).is_none());
+        example.read_with(cx, |example, cx| {
+            assert!(example.plan.archived);
+            assert_eq!(example.plan.collapsed, None);
+            assert!(example.view.read(cx).plans.links.anchor(11).is_none());
+            assert!(example.view.read(cx).plans.links.buttons(11).is_empty());
+        });
+        toggle_step(cx, "archived-plans-toggle");
+        assert!(cx.debug_bounds("plan-step-build").is_none());
+        toggle_step(cx, heading);
+        assert!(cx.debug_bounds("plan-full-build-11").is_some());
+        example.update(cx, |example, cx| {
+            assert!(example.view.read(cx).plans.links.buttons(11).is_empty());
+            assert!(example.view.read(cx).plans.links.anchor(11).is_some());
+            example.restore_conflict = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        toggle_step(cx, archive);
+        assert!(example.read_with(cx, |example, _| example.plan.archived));
+        example.update(cx, |example, cx| {
+            example.restore_conflict = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        toggle_step(cx, archive);
+        assert!(cx.debug_bounds("archived-plans-toggle").is_none());
+        example.read_with(cx, |example, cx| {
+            assert!(!example.plan.archived);
+            assert_eq!(example.view.read(cx).plans.links.buttons(11).len(), 1);
+        });
     }
 
     #[gpui::test]

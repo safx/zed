@@ -129,8 +129,24 @@ enum BacklogAction {
 
 #[derive(clap::Subcommand)]
 enum PlanAction {
-    /// Show this task's plans, revisions and change proposals
-    List,
+    /// Show this task's active plans, revisions and change proposals
+    List {
+        /// Include archived plans
+        #[arg(long)]
+        all: bool,
+    },
+    /// Archive your plan and free its slot for a new plan in this task
+    Archive {
+        id: String,
+        #[arg(long)]
+        revision: u64,
+    },
+    /// Restore your archived plan when you have no active plan in this task
+    Unarchive {
+        id: String,
+        #[arg(long)]
+        revision: u64,
+    },
     /// Create or replace your plan. Use stable step ids across updates.
     Set {
         /// The plan id from list, required for updates
@@ -195,7 +211,13 @@ impl PlanAction {
             Ok(serde_json::from_str(&contents)?)
         };
         Ok(match self {
-            Self::List => json!({"type": "plan_list"}),
+            Self::List { all } => json!({"type": "plan_list", "all": all}),
+            Self::Archive { id, revision } => {
+                json!({"type": "plan_archive", "id": id, "revision": revision})
+            }
+            Self::Unarchive { id, revision } => {
+                json!({"type": "plan_unarchive", "id": id, "revision": revision})
+            }
             Self::Set { id, revision, json, resolve } => {
                 let document = read_json(json)?;
                 json!({
@@ -671,6 +693,28 @@ mod claude_stop_title_tests {
         assert_eq!(request["type"], "plan_set");
         assert_eq!(request["revision"], 7);
         assert_eq!(request["resolve"], serde_json::json!(["proposal"]));
+        Ok(())
+    }
+
+    #[test]
+    fn plan_history_is_opt_in_and_archive_commands_require_a_revision() -> anyhow::Result<()> {
+        use clap::Parser as _;
+        let request = |args: &[&str]| -> anyhow::Result<serde_json::Value> {
+            let Some(super::Command::Plan { action }) = super::Args::try_parse_from(args)?.command else {
+                anyhow::bail!("expected the plan command");
+            };
+            action.request(std::io::empty())
+        };
+        assert_eq!(request(&["agentium", "plan", "list"])?["all"], false);
+        assert_eq!(request(&["agentium", "plan", "list", "--all"])?["all"], true);
+        for action in ["archive", "unarchive"] {
+            assert!(request(&["agentium", "plan", action, "plan"]).is_err());
+            assert!(request(&["agentium", "plan", action, "--revision", "7"]).is_err());
+            assert_eq!(
+                request(&["agentium", "plan", action, "plan", "--revision", "7"])?,
+                serde_json::json!({"type":format!("plan_{action}"),"id":"plan","revision":7})
+            );
+        }
         Ok(())
     }
 
@@ -2790,7 +2834,10 @@ fn handle_cli_request(
         return Task::ready(serde_json::json!({ "ok": false, "error": format!("{error:#}") }));
     }
 
-    if matches!(request["type"].as_str(), Some("plan_list" | "plan_set" | "plan_patch" | "plan_propose" | "plan_take")) {
+    if matches!(
+        request["type"].as_str(),
+        Some("plan_list" | "plan_set" | "plan_patch" | "plan_propose" | "plan_take" | "plan_archive" | "plan_unarchive")
+    ) {
         return app.plan_request(peer_ancestor_pids, request, cx);
     }
 

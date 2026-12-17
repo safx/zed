@@ -190,7 +190,9 @@ When several steps in one plan share an item, only one step shows its title and 
 
 Bold text marks work in progress or ready for action. Waiting and future work uses regular text. Completed items and answered questions use muted text. A You do item stays in regular text while its step is pending and can remain bold after the step finishes. A requested proposal on a future step becomes bold when its agent starts working on it. Completing an item leaves the plan unchanged.
 
-Each task can have one plan per Claude Code session, Codex conversation or Codex ACP tab, with or without an issue or Coordinator. Plans survive closing the tab and reopening the app. A closed agent’s plan starts folded and another agent can adopt it after review. A resumed session keeps ownership until someone adopts its plan. Proposals from a peer or the Coordinator appear separately until the owner reviews them. Proposals do not send messages or start agent turns. Agentium stores plans, proposals and the last viewed documents in `plans.json` in its data directory. The [agentium-inbox skill](skills/agentium-inbox/SKILL.md) describes when to maintain plans.
+Each task can have one active plan per Claude Code session, Codex conversation or Codex ACP tab, with or without an issue or Coordinator. Plans survive closing the tab and reopening the app. A closed agent’s plan starts folded and another agent can adopt it after review. A resumed session keeps ownership until someone adopts its plan. Proposals from a peer or the Coordinator appear separately until the owner reviews them. Proposals do not send messages or start agent turns. Agentium stores plans, proposals and the last viewed documents in `plans.json` in its data directory. The [agentium-inbox skill](skills/agentium-inbox/SKILL.md) describes when to maintain plans.
+
+Choose **Archive** on a plan card to put it aside. Open **Archived** under Plans to review the history, including plans from closed tabs. **Unarchive** restores a plan to its original owner. If that owner already has an active plan here, archive the active plan first. Both operations preserve steps, links, proposals and To do assignments. Completing all steps and closing an agent tab leave the plan in the active list. The Coordinator checks active plans only.
 
 ### Experimental Task Coordinator
 
@@ -284,7 +286,7 @@ agentium tab list [--arena <PATH>] [--json]
 
 ### `agentium plan`
 
-Run these commands in an Agentium agent tab with a task. They use the running app and the same task selection as To do. `list` returns the task id, plans, owners, revisions, proposals, and whether each plan is yours or closed.
+Run these commands in an Agentium agent tab with a task. They use the running app and the same task selection as To do. `list` returns the task id, active plans, owners, revisions, proposals, and whether each plan is yours. `closed` reflects whether the owner's tab is open. `archived` identifies plans put aside with Archive.
 
 ```bash
 agentium plan list
@@ -316,6 +318,8 @@ EOF
 agentium plan propose <plan-id> --revision 3 "Check alert coverage first"
 agentium plan take <plan-id> --revision 3
 ```
+
+Use `agentium plan archive <plan-id> --revision <n>` to archive your plan and allow a new one in this task. Run `agentium plan list --all` to include archived plans. An archived plan stays read-only until restored with `agentium plan unarchive <plan-id> --revision <n>`. Both commands require the owner and current revision and return the new revision. Task Overview also lets the user archive or restore plans for any agent, including closed tabs.
 
 Use `set` to create a plan. Each step needs a stable `id`, a `title` and a `status` (`pending`, `in_progress`, `waiting`, `blocked` or `done`). A blocked step requires a `reason`. Optional fields include `group`, Markdown `description` and `links` to numeric Question and To do ids in this task. In the example, replace `$plan_id` with the returned id and 42 with the actual Question id.
 

@@ -9,9 +9,10 @@ Run only when `TERM_PROGRAM` is `agentium`. Otherwise ask in the conversation as
 
 ## Plans
 
-Use your judgment. Start a plan early for work with several stages, including investigations. Skip quick answers and small edits. Each task can have one plan per agent session, with or without an issue or Coordinator. Keep it across turns and side questions.
+Use your judgment. Start a plan early for work with several stages, including investigations. Skip quick answers and small edits. Each task can have one active plan per agent session, with or without an issue or Coordinator. Keep it across turns and side questions.
 
 - Run `agentium plan list` once when starting or resuming planned work (including Go or an answer), after compaction, or when the task or revision is uncertain. Check the task, `yours` and outstanding proposals. A shared arena follows the selected task. A standalone arena has no plans.
+- When the user wants to put a plan aside or start a separate plan, archive your current plan with `agentium plan archive <plan-id> --revision <n>` before creating the next one. Leave completed plans visible by default. The `closed` flag refers to the owner's tab. Use `agentium plan list --all` to find archived plans. Use `agentium plan unarchive <plan-id> --revision <n>` to resume your own archived plan when you have no active plan in this task.
 - Write in the user's language. The user should see the goal, approach, current work, next step and any decision they face without expanding a step. Use short titles and consecutive `group` labels for separate efforts.
 - Keep optional Markdown `description` to one or two lines by default. Keep decisions and brief reasons for changes of course so you can resume after compaction. Link to the PR or issue comment for measurements and history. Keep only numbers needed for a decision or to resume safely.
 - Prioritize handoffs. When you ask a question or give the user work, immediately link the returned ids to the relevant steps and put who needs to do what in the visible `reason`. Update when the answer arrives or the wait ends. Batch related progress at meaningful milestones, a change of approach or a new blocker. Skip plan writes for routine activity or unchanged progress.

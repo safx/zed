@@ -4607,7 +4607,7 @@ impl AgentiumApp {
                 .and_then(|tab| tab.live())
         });
         let info = live.map(|(arena, _, item)| self.tab_info(item.as_ref(), &arena, cx));
-        let plan = asker.and_then(|owner| self.plans.for_owner(task, owner));
+        let plan = asker.and_then(|owner| self.plans.active_for_owner(task, owner));
         let working_todo_ids = match (plan, info.as_ref().and_then(|info| info.state)) {
             (Some(plan), Some("running" | "permission")) => {
                 self.inbox_todos.read(cx).working_for(task, &plan.owner)
@@ -13974,7 +13974,8 @@ mod tests {
         }
         let refused = [
             "tab_send_message", "tab_new", "tab_log", "todo_ask", "todo_take", "todo_done",
-            "todo_update", "plan_set", "plan_patch", "plan_take", "coordinator_summary", "something_new",
+            "todo_update", "plan_set", "plan_patch", "plan_take", "plan_archive", "plan_unarchive",
+            "coordinator_summary", "something_new",
         ];
         for request_type in refused {
             let request = serde_json::json!({ "type": request_type });

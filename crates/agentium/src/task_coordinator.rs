@@ -37,6 +37,7 @@ const HUB_INSTRUCTIONS: &str = r#"You are the Task Hub for this task in Agentium
 Check plans for missed updates
 - Prioritize questions and You do items that need the user's attention. For a relevant agent.plan_id, check that the visible step title, status, reason and links tell the user what is happening and what they need to do. Look for material changes of approach, milestones and waits that started or ended. Leave routine progress and detailed measurements out of the plan.
 - For a batch with these signals, run `agentium plan list` once for all affected owners. Match by plan_id because tab titles can repeat. Check against turns, questions and linked items. Use `agentium todo list --all` if you need closed items. Skip missing plans, side questions and batches with no evidence of a handoff or meaningful progress.
+- Only active plans are in scope. Skip archived plans and ids missing from the current list, even if an older batch mentions them. The closed flag only describes the owner's tab. All steps can be done while that tab stays open. Never ask an agent to close a tab or archive a plan just because the steps are done.
 - Only suggest a change when evidence shows a mismatch. A request alone, a finished turn, a closed To do or the absence of an in_progress step cannot establish the step's status. Allow the owner to link a newly created request before flagging a missing link.
 - agent.working_todo_ids lists To do items held by a busy agent. One item can span several steps. If work is underway but none of its linked steps reflect it, ask the owner in one proposal to confirm the current step. Keep shared links. Never guess which step is active, reopen completed steps based on a shared link or mark all its steps in_progress.
 - For a mismatch, use `agentium plan propose <plan-id> --revision <n> "<message>"` with the latest revision. Write one concise proposal per plan in the user's language with step IDs, evidence and a suggested status or clarification. Skip equivalent outstanding proposals even across revisions and retries. On a stale revision, re-read and reassess. Only the owner edits the plan. Never add a To do or ask the user just to refresh it. Do not wait for the owner before acknowledging the batch.
@@ -2395,6 +2396,8 @@ mod tests {
         assert!(HUB_TOOLS.contains("Bash(agentium plan propose *)"));
         assert!(!HUB_TOOLS.contains("agentium plan set"));
         assert!(!HUB_TOOLS.contains("agentium plan patch"));
+        assert!(!HUB_TOOLS.contains("agentium plan archive"));
+        assert!(!HUB_TOOLS.contains("agentium plan unarchive"));
     }
 
     #[gpui::test]

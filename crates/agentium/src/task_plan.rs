@@ -284,6 +284,8 @@ pub(crate) struct Plan {
     pub document: Document,
     pub proposals: Vec<Suggestion>,
     #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
     pub seen: Option<Document>,
     #[serde(default)]
     pub collapsed: Option<bool>,
@@ -293,7 +295,14 @@ pub(crate) struct Plan {
 #[serde(tag = "type")]
 enum Command {
     #[serde(rename = "plan_list")]
-    List,
+    List {
+        #[serde(default)]
+        all: bool,
+    },
+    #[serde(rename = "plan_archive")]
+    Archive { id: Uuid, revision: u64 },
+    #[serde(rename = "plan_unarchive")]
+    Unarchive { id: Uuid, revision: u64 },
     #[serde(rename = "plan_set")]
     Set {
         id: Option<Uuid>,
@@ -449,10 +458,64 @@ impl Plans {
         }
     }
 
-    pub(crate) fn for_owner(&self, task: Uuid, owner: &InboxAsker) -> Option<&Plan> {
+    pub(crate) fn for_task(
+        &self,
+        task: Uuid,
+        include_archived: bool,
+    ) -> impl Iterator<Item = &Plan> {
         self.entries
             .iter()
-            .find(|plan| plan.task == task && &plan.owner == owner)
+            .filter(move |plan| plan.task == task && (include_archived || !plan.archived))
+    }
+
+    pub(crate) fn active_for_owner(&self, task: Uuid, owner: &InboxAsker) -> Option<&Plan> {
+        self.for_task(task, false).find(|plan| &plan.owner == owner)
+    }
+
+    fn for_update(&mut self, task: Uuid, id: Uuid, revision: u64) -> Result<&mut Plan> {
+        let plan = self
+            .entries
+            .iter_mut()
+            .find(|plan| plan.task == task && plan.id == id)
+            .context("No such plan in this task")?;
+        ensure!(
+            plan.revision == revision,
+            "Run agentium plan list{} and use the current --revision",
+            if plan.archived { " --all" } else { "" }
+        );
+        Ok(plan)
+    }
+
+    pub(crate) fn set_archived(
+        &mut self,
+        task: Uuid,
+        id: Uuid,
+        revision: u64,
+        owner: &InboxAsker,
+        archived: bool,
+    ) -> Result<&Plan> {
+        if let Some(error) = &self.load_error {
+            bail!("{error}");
+        }
+        let active = self.active_for_owner(task, owner).map(|plan| plan.id);
+        let plan = self.for_update(task, id, revision)?;
+        ensure!(
+            &plan.owner == owner,
+            "Only the owner can archive or unarchive this plan from the CLI"
+        );
+        ensure!(
+            plan.archived != archived,
+            "This plan is already {}",
+            if archived { "archived" } else { "active" }
+        );
+        if !archived && let Some(active) = active {
+            bail!(
+                "This agent already has an active plan in this task. Archive plan {active} before restoring this one."
+            );
+        }
+        plan.archived = archived;
+        plan.revision += 1;
+        Ok(plan)
     }
 
     pub fn max_link_id(&self) -> u64 {
@@ -486,7 +549,16 @@ impl Plans {
             bail!("{error}");
         }
         let (id, revision) = match &command {
-            Command::List => bail!("Use list without a change"),
+            Command::List { .. } => bail!("Use list without a change"),
+            Command::Archive { id, revision } | Command::Unarchive { id, revision } => {
+                let archived = matches!(command, Command::Archive { .. });
+                let plan =
+                    self.set_archived(actor.task, *id, *revision, actor.owner()?, archived)?;
+                return Ok(PlanChange {
+                    plan: plan.clone(),
+                    patch: None,
+                });
+            }
             Command::Set { id, revision, .. } => (*id, *revision),
             Command::Patch { id, revision, .. }
             | Command::Propose { id, revision, .. }
@@ -495,16 +567,13 @@ impl Plans {
         let already_owns = actor
             .session
             .as_ref()
-            .is_some_and(|owner| self.for_owner(actor.task, owner).is_some());
+            .is_some_and(|owner| self.active_for_owner(actor.task, owner).is_some());
         let plan = if let Some(id) = id {
-            let plan = self
-                .entries
-                .iter_mut()
-                .find(|plan| plan.task == actor.task && plan.id == id)
-                .context("No such plan in this task")?;
+            let revision = revision.context("Updating a plan requires both --id and --revision")?;
+            let plan = self.for_update(actor.task, id, revision)?;
             ensure!(
-                Some(plan.revision) == revision,
-                "Run agentium plan list and use the current --revision"
+                !plan.archived,
+                "This plan is archived. Unarchive it before making changes."
             );
             Some(plan)
         } else {
@@ -515,7 +584,9 @@ impl Plans {
             None
         };
         let (document, resolve, show_changed) = match command {
-            Command::List => bail!("Not a plan change"),
+            Command::List { .. } | Command::Archive { .. } | Command::Unarchive { .. } => {
+                bail!("Not a document change")
+            }
             Command::Set {
                 document, resolve, ..
             } => (document, resolve, None),
@@ -624,6 +695,7 @@ impl Plans {
                 revision: 1,
                 document,
                 proposals: Vec::new(),
+                archived: false,
                 seen: None,
                 collapsed: None,
             });
@@ -679,9 +751,11 @@ impl AgentiumApp {
         if let Some(error) = &self.plans.load_error {
             bail!("{error}");
         }
+        let include_archived =
+            matches!(command, Command::List { all: true }) && caller.coordinator_task.is_none();
         let mut open = HashSet::new();
         let mut names = std::collections::HashMap::new();
-        for plan in self.plans.entries.iter().filter(|plan| plan.task == task) {
+        for plan in self.plans.for_task(task, include_archived) {
             if let Some((arena, _, item)) = self
                 .tab_for_asker(&plan.owner, cx)
                 .and_then(|tab| tab.live())
@@ -690,15 +764,15 @@ impl AgentiumApp {
                 names.insert(plan.id, self.tab_info(item.as_ref(), &arena, cx).title);
             }
         }
-        if matches!(command, Command::List) {
-            let plans: Vec<_> = self.plans.entries.iter()
-                .filter(|plan| plan.task == task)
+        if matches!(command, Command::List { .. }) {
+            let plans: Vec<_> = self.plans.for_task(task, include_archived)
                 .map(|plan| {
                     json!({
                         "id": plan.id,
                         "owner": names.get(&plan.id).unwrap_or(&plan.name),
                         "yours": caller.coordinator_task.is_none() && caller.asker.as_ref() == Some(&plan.owner),
                         "closed": !open.contains(&plan.owner),
+                        "archived": plan.archived,
                         "revision": plan.revision,
                         "document": plan.document,
                         "proposals": plan.proposals,
@@ -742,8 +816,12 @@ impl AgentiumApp {
                     .map(|question| question.id),
             )
             .collect();
+        let archive_change = matches!(command, Command::Archive { .. } | Command::Unarchive { .. });
         let change = self.plans.change(&actor, command, &open, &links)?;
-        let result = change.response();
+        let mut result = change.response();
+        if archive_change {
+            result["archived"] = json!(change.plan.archived);
+        }
         if change.should_save() {
             self.plans.save(cx);
             cx.notify();
@@ -1265,6 +1343,149 @@ mod tests {
     }
 
     #[test]
+    fn archiving_frees_the_owner_and_restoring_never_replaces_an_active_plan() -> Result<()> {
+        let mut plans = Plans::default();
+        let owner = agent(Uuid::new_v4());
+        let peer = agent(owner.task);
+        let links = HashSet::from([10, 11, 12]);
+        let open = HashSet::new();
+        let plan = plans
+            .change(&owner, set(None, document()?), &open, &links)?
+            .plan;
+        let archive = |revision| Command::Archive {
+            id: plan.id,
+            revision,
+        };
+        let restore = |revision| Command::Unarchive {
+            id: plan.id,
+            revision,
+        };
+        assert!(plans.change(&peer, archive(1), &open, &links).is_err());
+        assert!(plans.change(&owner, archive(0), &open, &links).is_err());
+        assert!(plans.change(&owner, restore(1), &open, &links).is_err());
+        assert!(
+            plans
+                .change(&agent(Uuid::new_v4()), archive(1), &open, &links)
+                .is_err()
+        );
+        let archived = plans.change(&owner, archive(1), &open, &links)?.plan;
+        assert!(archived.archived);
+        assert_eq!(archived.revision, 2);
+        assert_eq!(plans.for_task(owner.task, false).count(), 0);
+        assert_eq!(plans.for_task(owner.task, true).count(), 1);
+        assert!(plans.active_for_owner(owner.task, owner.owner()?).is_none());
+        assert!(plans.change(&owner, archive(2), &open, &links).is_err());
+        assert!(plans.change(&peer, restore(2), &open, &links).is_err());
+        assert!(plans.change(&owner, restore(1), &open, &links).is_err());
+        assert!(
+            plans
+                .change(&owner, set(Some(&archived), document()?), &open, &links)
+                .is_err()
+        );
+        assert!(
+            plans
+                .change(
+                    &owner,
+                    patch(&archived, json!({"goal":"Change"}), &[])?,
+                    &open,
+                    &links
+                )
+                .is_err()
+        );
+        assert!(
+            plans
+                .change(
+                    &peer,
+                    Command::Take {
+                        id: plan.id,
+                        revision: 2
+                    },
+                    &open,
+                    &links
+                )
+                .is_err()
+        );
+        let coordinator = Actor {
+            task: owner.task,
+            session: None,
+            name: "Coordinator".into(),
+        };
+        assert!(
+            plans
+                .change(&coordinator, restore(2), &open, &links)
+                .is_err()
+        );
+        assert!(
+            plans
+                .change(
+                    &coordinator,
+                    Command::Propose {
+                        id: plan.id,
+                        revision: 2,
+                        message: "Check".into(),
+                    },
+                    &open,
+                    &links
+                )
+                .is_err()
+        );
+
+        let next = plans
+            .change(&owner, set(None, document()?), &open, &links)?
+            .plan;
+        assert_ne!(next.id, plan.id);
+        assert_eq!(plans.for_task(owner.task, true).count(), 2);
+        assert_eq!(
+            plans
+                .for_task(owner.task, false)
+                .map(|plan| plan.id)
+                .collect::<Vec<_>>(),
+            [next.id]
+        );
+        assert!(plans.change(&owner, restore(2), &open, &links).is_err());
+        assert_eq!(
+            plans
+                .active_for_owner(owner.task, owner.owner()?)
+                .map(|plan| plan.id),
+            Some(next.id)
+        );
+        plans.set_archived(next.task, next.id, next.revision, &next.owner, true)?;
+        let restored = plans.change(&owner, restore(2), &open, &links)?.plan;
+        assert!(!restored.archived);
+        assert_eq!(restored.id, plan.id);
+        assert_eq!(restored.revision, 3);
+        assert_eq!(restored.owner, plan.owner);
+        assert_eq!(restored.document, plan.document);
+        assert_eq!(
+            plans
+                .active_for_owner(owner.task, owner.owner()?)
+                .map(|plan| plan.id),
+            Some(plan.id)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn plans_saved_before_archiving_remain_active() -> Result<()> {
+        let mut plans = Plans::default();
+        let owner = agent(Uuid::new_v4());
+        let plan = plans
+            .change(
+                &owner,
+                set(None, document()?),
+                &HashSet::new(),
+                &HashSet::from([10, 11, 12]),
+            )?
+            .plan;
+        let mut saved = serde_json::to_value(&plan)?;
+        saved.as_object_mut().context("plan")?.remove("archived");
+        let restored: Plan = serde_json::from_value(saved)?;
+        assert!(!restored.archived);
+        assert_eq!(restored.document, plan.document);
+        Ok(())
+    }
+
+    #[test]
     fn handoff_needs_a_closed_owner_in_the_same_task_and_current_revision() -> Result<()> {
         let mut plans = Plans::default();
         let task = Uuid::new_v4();
@@ -1275,8 +1496,12 @@ mod tests {
         let plan = plans
             .change(&author, set(None, document()?), &open, &links)?
             .plan;
-        assert!(plans.for_owner(task, other.owner()?).is_none());
-        assert!(plans.for_owner(Uuid::new_v4(), author.owner()?).is_none());
+        assert!(plans.active_for_owner(task, other.owner()?).is_none());
+        assert!(
+            plans
+                .active_for_owner(Uuid::new_v4(), author.owner()?)
+                .is_none()
+        );
         let take = |revision| Command::Take {
             id: plan.id,
             revision,
@@ -1290,9 +1515,11 @@ mod tests {
         );
         assert!(plans.change(&other, take(0), &closed, &links).is_err());
         let adopted = plans.change(&other, take(1), &closed, &links)?.plan;
-        assert!(plans.for_owner(task, author.owner()?).is_none());
+        assert!(plans.active_for_owner(task, author.owner()?).is_none());
         assert_eq!(
-            plans.for_owner(task, other.owner()?).map(|plan| plan.id),
+            plans
+                .active_for_owner(task, other.owner()?)
+                .map(|plan| plan.id),
             Some(plan.id)
         );
         assert_eq!(&adopted.owner, other.owner()?);
@@ -1385,11 +1612,17 @@ mod tests {
         let entry = plans.entries.first_mut().expect("plan");
         entry.collapsed = Some(true);
         entry.seen = Some(entry.document.clone());
+        plans
+            .set_archived(plan.task, plan.id, plan.revision, &plan.owner, true)
+            .expect("archive");
         cx.update(|cx| plans.save(cx));
         plans.writer.last().expect("pending").await.expect("write");
         let loaded = Plans::load(path.clone());
         let restored = loaded.entries.first().expect("plan");
         assert_eq!(restored.owner, plan.owner);
+        assert!(restored.archived);
+        assert_eq!(restored.revision, 2);
+        assert!(loaded.active_for_owner(plan.task, &plan.owner).is_none());
         assert_eq!(restored.seen, Some(plan.document));
         assert_eq!(restored.collapsed, Some(true));
         assert_eq!(restored.proposals.len(), 1);
