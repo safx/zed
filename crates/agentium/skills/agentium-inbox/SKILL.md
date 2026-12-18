@@ -16,6 +16,7 @@ Use your judgment. Start a plan early for work with several stages, including in
 - Write in the user's language. The user should see the goal, approach, current work, next step and any decision they face without expanding a step. Use short titles and consecutive `group` labels for separate efforts.
 - Keep optional Markdown `description` to one or two lines by default. Keep decisions and brief reasons for changes of course so you can resume after compaction. Link to the PR or issue comment for measurements and history. Keep only numbers needed for a decision or to resume safely.
 - Prioritize handoffs. When you ask a question or give the user work, immediately link the returned ids to the relevant steps and put who needs to do what in the visible `reason`. Update when the answer arrives or the wait ends. Batch related progress at meaningful milestones, a change of approach or a new blocker. Skip plan writes for routine activity or unchanged progress.
+- Keep the full sequence of work in the plan. Link a single proposal to every step its Go covers. Task Overview keeps proposals for current steps in Pick. With no current step it uses the first unfinished one. Proposals linked only to later steps, completed steps or archived plans start folded. Keep status and links accurate even when the user gives instructions directly in chat.
 - Use `pending`, `in_progress`, `waiting` (an external event, name it in `reason`), `blocked` (needs intervention, requires `reason`) or `done`. Several steps can be current. A To do or Question can appear on multiple steps. Keep these links and judge each step's status independently.
 
 Create a plan with `set`. When dev passes, link the approval Question and add a final check in one `patch`. Substitute the returned plan id, revision and Question id. A quoted heredoc keeps apostrophes and `$path<.+>` literal.
@@ -80,7 +81,11 @@ If the command fails (e.g. `caller is not running inside an Agentium terminal or
 
 # Agentium To do
 
-The task's To do list in Task Overview: things the user must do, and work an agent does once the user says Go. Items belong to the task, not to your tab; each has an id, zero or more assigned agents, and a state (open, assigned, requested, done). Use it at the end of a turn, when you would otherwise list remaining items in chat. You do not wait on these; that is the difference from `todo ask`, which you use when you cannot continue without the answer. A decision is never a To do item, even at the end of a turn: ask it with `todo ask`. A You do item has only a Done button, so the user's choice cannot come back through it.
+Use To do for work that needs the user’s involvement. Each item belongs to the task and can have multiple assignees. At handoff, record these items in Task Overview.
+
+- Create one proposal for each outcome the user would independently choose to Go or Skip. Keep the steps of an authorized outcome in the Plan. For example, one Go to prepare a PR for merge can cover resolving conflicts, checking CI, reviewing bot comments and updating the PR description. Split work when the user might want one outcome and decline the other.
+- Check `agentium todo list` before adding work. Reuse an existing proposal covering the same outcome. If assigned to you, refresh outdated details with `agentium todo update <id> --detail "..."`. Keep the work within the scope the user approved. At handoff, check whether work done through chat also fulfills an assigned proposal. Verify the outcome before marking it done.
+- Use `todo ask` when the user needs to make a decision, including a new choice that comes up during an approved task. Use a You do item for an action only the user can perform. Its Done button cannot convey a choice.
 
 ```bash
 agentium todo add --user-task "Check the Failed lane on screen :: stop a Codex ACP tab with an error; the lane is red"
@@ -92,7 +97,7 @@ agentium todo done 12 --note "pushed as 3f2a1c"
 
 - `--user-task`: something only the user can do (verify on screen, configure, link), never a choice to make. `--proposal`: work an agent does if the user says Go. Add a proposal only once every decision it needs is answered: ask with `todo ask`, end the turn, and add it after the answer. Each is `TITLE :: DETAIL`, one item per `add`.
 - A proposal you `add` is assigned to you and already requested: you are expected to finish it and run `todo done <id>`. Add `--unassigned` when it is not yours to do (another repository or another agent's area), so the user can assign it from Task Overview or another agent can `todo take <id>`. A You do item you add shows you as Asked by; only the user closes or edits it, and `todo done` / `todo update` refuse it.
-- Aim for at most 5 new items per turn; a task holds at most 30 open items. Leave out FYIs and known limitations; those go in your final report.
+- Aim for at most 5 new items per turn. A task holds at most 30 open items. Leave out FYIs and known limitations; those go in your final report.
 - After adding, update your plan if you have one before handing back to the user. Link related ids together, make the requested action visible, and mark a step blocked only when it cannot proceed. Write only the count in chat (e.g. "4 items added to Task Overview To do"), not the items.
 - If `todo add` fails (e.g. `caller is not running inside an Agentium terminal or ACP tab`), list the actual user tasks and proposals in chat and say they were not saved to Task Overview. Do not turn them into `todo ask` questions.
 - Include things the user said they will do later (e.g. "I'll check the CI failure later") as user tasks, so they are not lost.

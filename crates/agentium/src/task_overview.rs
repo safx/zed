@@ -80,10 +80,51 @@ struct Backlink {
     anchor: ScrollAnchor,
 }
 
+// A proposal may belong to several steps or plans. The earliest position wins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum PlanPosition {
+    Current,
+    Upcoming,
+    Completed,
+    Archived,
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct PlanPositions {
+    pub has_active_plan: bool,
+    pub by_item: HashMap<u64, PlanPosition>,
+}
+
+impl PlanPositions {
+    pub(crate) fn include(&mut self, document: &Document, archived: bool) {
+        self.has_active_plan |= !archived;
+        let mut use_next = !document.steps.iter().any(|step| step.status.current());
+        for step in &document.steps {
+            let position = if archived {
+                PlanPosition::Archived
+            } else if step.status == Status::Done {
+                PlanPosition::Completed
+            } else if step.status.current() || use_next {
+                use_next = false;
+                PlanPosition::Current
+            } else {
+                PlanPosition::Upcoming
+            };
+            for &id in &step.links {
+                self.by_item
+                    .entry(id)
+                    .and_modify(|existing| *existing = position.min(*existing))
+                    .or_insert(position);
+            }
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct PlanLinks {
     items: HashMap<u64, ScrollAnchor>,
     steps: HashMap<u64, Vec<Backlink>>,
+    pub positions: PlanPositions,
 }
 
 impl PlanLinks {
@@ -139,6 +180,7 @@ pub(crate) struct OverviewPlans {
 impl OverviewPlans {
     fn begin_render(&mut self) {
         self.links.steps.clear();
+        self.links.positions = PlanPositions::default();
         // A click can reveal a folded target on the next frame. Reuse its anchor
         // without keeping questions from a now-hidden plan in the overview.
         self.previous_items = std::mem::take(&mut self.links.items);
@@ -410,11 +452,12 @@ impl AgentiumApp {
         }
         let state = &mut overview.plans;
         state.begin_render();
-        let archived_count = self
-            .plans
-            .for_task(task, true)
-            .filter(|plan| plan.archived)
-            .count();
+        // Folding a plan or hiding the archive must not change the To do list.
+        let mut archived_count = 0;
+        for plan in self.plans.for_task(task, true) {
+            state.links.positions.include(&plan.document, plan.archived);
+            archived_count += usize::from(plan.archived);
+        }
         if archived_count == 0 {
             state.show_archived = false;
         }
@@ -1021,6 +1064,46 @@ mod tests {
         assert_eq!(LinkState::Question.emphasis(Status::Blocked), Active);
         assert_eq!(LinkState::Answered.emphasis(Status::InProgress), Complete);
         assert_eq!(LinkState::Assumed.emphasis(Status::Blocked), Waiting);
+    }
+
+    #[test]
+    fn proposals_follow_every_current_step_and_the_first_unfinished_step_per_plan() -> anyhow::Result<()> {
+        use super::PlanPosition::{Archived, Completed, Current, Upcoming};
+        use super::PlanPositions;
+
+        let mut positions = PlanPositions::default();
+        let archive = serde_json::from_value(serde_json::json!({
+            "goal":"Old", "approach":"Previous release",
+            "steps":[{"id":"old","title":"Old","status":"in_progress","links":[1,2,3,4]}]
+        }))?;
+        positions.include(&archive, true);
+        assert!(!positions.has_active_plan);
+        let rollout = serde_json::from_value(serde_json::json!({
+            "goal":"Roll out", "approach":"Test before release",
+            "steps":[
+                {"id":"first","title":"Prepare","status":"done","links":[2,3,4]},
+                {"id":"next","title":"Test","status":"pending","links":[3,5]},
+                {"id":"later","title":"Release","status":"pending","links":[4,5,6]}
+            ]
+        }))?;
+        positions.include(&rollout, false);
+        assert!(positions.has_active_plan);
+        let checks = serde_json::from_value(serde_json::json!({
+            "goal":"Verify", "approach":"Run in parallel",
+            "steps":[
+                {"id":"later","title":"Later","status":"pending","links":[7]},
+                {"id":"blocked","title":"Access","status":"blocked","reason":"Token","links":[6]},
+                {"id":"wait","title":"CI","status":"waiting","links":[8]},
+                {"id":"run","title":"Test","status":"in_progress","links":[9]}
+            ]
+        }))?;
+        positions.include(&checks, false);
+        positions.include(&archive, true);
+        assert_eq!(positions.by_item, std::collections::HashMap::from([
+            (1, Archived), (2, Completed), (3, Current), (4, Upcoming), (5, Current),
+            (6, Current), (7, Upcoming), (8, Current), (9, Current),
+        ]));
+        Ok(())
     }
 
     #[test]

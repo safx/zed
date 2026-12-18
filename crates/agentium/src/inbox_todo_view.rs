@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
@@ -22,6 +22,7 @@ use uuid::Uuid;
 use workspace::Pane;
 
 use crate::arena::Arena;
+use crate::task_overview::PlanPosition;
 use crate::{InboxAsker, inbox_todo_color, with_from_line};
 
 gpui::actions!(
@@ -1535,6 +1536,45 @@ enum ItemText {
     Detail,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum TodoGroup {
+    Pick,
+    Unlinked,
+    YouDo,
+    Working,
+    Upcoming,
+    CompletedSteps,
+    ArchivedPlans,
+    Stale,
+    OffTask,
+}
+
+impl TodoGroup {
+    fn heading(self) -> (Option<&'static str>, &'static str, String) {
+        match self {
+            Self::Pick => (None, "Pick", "Go to have the agent do it, Skip to drop it".into()),
+            Self::Unlinked => (None, "Other proposals", "No Plan link".into()),
+            Self::YouDo => (None, "You do", "Done when finished".into()),
+            Self::Working => (Some("todo-working-toggle"), "Working", "With an agent".into()),
+            Self::Upcoming => (Some("todo-upcoming-toggle"), "Upcoming", "Later Plan steps".into()),
+            Self::CompletedSteps => (Some("todo-completed-toggle"), "Completed steps", "Open proposals".into()),
+            Self::ArchivedPlans => (Some("todo-archived-toggle"), "Archived plans", "Open proposals".into()),
+            Self::Stale => (
+                Some("todo-stale-toggle"),
+                "Stale",
+                format!("No update for {} days", STALE_AFTER.num_days()),
+            ),
+            Self::OffTask => (Some("todo-aside-toggle"), "Off task", "Not needed to finish this task".into()),
+        }
+    }
+}
+
+struct TodoRow<'a> {
+    item: &'a TodoItem,
+    status: Option<ItemStatus>,
+    choice: Option<TodoChoice>,
+}
+
 /// The To do list of one task (or task-less arena) in Task Overview.
 pub(crate) struct InboxTodoView {
     plan_links: crate::task_overview::PlanLinks,
@@ -1554,8 +1594,8 @@ pub(crate) struct InboxTodoView {
     error: Option<String>,
     last_report: Option<SendReport>,
     show_done: bool,
-    show_aside: bool,
-    show_stale: bool,
+    expanded_groups: HashSet<TodoGroup>,
+    expanded_unlinked: HashSet<u64>,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -1584,8 +1624,8 @@ impl InboxTodoView {
             error: None,
             last_report: None,
             show_done: false,
-            show_aside: false,
-            show_stale: false,
+            expanded_groups: HashSet::new(),
+            expanded_unlinked: HashSet::new(),
             focus_handle: cx.focus_handle(),
             _subscriptions: vec![subscription],
         };
@@ -1593,11 +1633,50 @@ impl InboxTodoView {
         this
     }
 
+    fn status(&self, item: &TodoItem, cx: &App) -> Option<ItemStatus> {
+        self.todos.read(cx).status(item, |asker| {
+            self.assignees.get(&item.id).is_some_and(|rows| {
+                rows.iter().any(|row| row.busy && &row.asker == asker)
+            })
+        })
+    }
+
+    fn group(&self, item: &TodoItem, status: Option<ItemStatus>, now: DateTime<Utc>) -> TodoGroup {
+        if item.aside {
+            return TodoGroup::OffTask;
+        }
+        if item.is_stale(now) {
+            return TodoGroup::Stale;
+        }
+        if item.kind == InboxTodoKind::UserTask {
+            return TodoGroup::YouDo;
+        }
+        if status == Some(ItemStatus::Working) {
+            return TodoGroup::Working;
+        }
+        let positions = &self.plan_links.positions;
+        match positions.by_item.get(&item.id) {
+            Some(PlanPosition::Current) => TodoGroup::Pick,
+            Some(PlanPosition::Upcoming) => TodoGroup::Upcoming,
+            Some(PlanPosition::Completed) => TodoGroup::CompletedSteps,
+            Some(PlanPosition::Archived) => TodoGroup::ArchivedPlans,
+            None if positions.has_active_plan => TodoGroup::Unlinked,
+            None => TodoGroup::Pick,
+        }
+    }
+
     pub(crate) fn reveal(&mut self, id: u64, cx: &mut Context<Self>) {
-        if let Some(item) = self.todos.read(cx).items().iter().find(|item| item.id == id) {
-            self.show_done |= !item.is_open();
-            self.show_aside |= item.aside;
-            self.show_stale |= item.is_stale(Utc::now());
+        if let Some(item) = self.todos.read(cx).item(id) {
+            if item.is_open() {
+                let group = self.group(item, self.status(item, cx), Utc::now());
+                if group == TodoGroup::Unlinked {
+                    self.expanded_unlinked.insert(id);
+                } else {
+                    self.expanded_groups.insert(group);
+                }
+            } else {
+                self.show_done = true;
+            }
             self.sync_texts(cx);
             cx.notify();
         }
@@ -1608,6 +1687,8 @@ impl InboxTodoView {
     pub(crate) fn set_scope(&mut self, scope: TodoScope, window: &mut Window, cx: &mut Context<Self>) {
         if self.scope != scope {
             self.scope = scope;
+            self.expanded_groups.clear();
+            self.expanded_unlinked.clear();
             self.error = None;
             self.last_report = None;
             self.reconcile(window, cx);
@@ -1651,8 +1732,9 @@ impl InboxTodoView {
             }
             requests.insert(item.id, asks);
         }
+        let positions_changed = self.plan_links.positions != plans.links.positions;
         self.plan_links = plans.links.clone();
-        if self.open_asks != requests {
+        if positions_changed || self.open_asks != requests {
             self.open_asks = requests;
             cx.notify();
         }
@@ -1759,6 +1841,7 @@ impl InboxTodoView {
             }
         }
         self.texts.retain(|key, _| wanted.contains_key(key));
+        self.expanded_unlinked.retain(|id| wanted.contains_key(&(*id, ItemText::Title)));
         let shows_detail = |todo_id: &u64| wanted.contains_key(&(*todo_id, ItemText::Detail));
         self.overflowing_details.retain(shows_detail);
         self.expanded_details.retain(shows_detail);
@@ -2046,15 +2129,20 @@ impl InboxTodoView {
 
     fn render_item(
         &self,
-        item: &TodoItem,
-        stale: bool,
-        choice: Option<TodoChoice>,
+        row: TodoRow<'_>,
+        group: TodoGroup,
         styles: &TextStyles,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let colors = cx.theme().colors().clone();
         let todo_color = inbox_todo_color();
+        let TodoRow { item, status, choice } = row;
+        let stale = group == TodoGroup::Stale;
         let todo_id = item.id;
+        let can_fold = group == TodoGroup::Unlinked
+            && choice.is_none()
+            && !self.pending_sessions.contains_key(&todo_id);
+        let compact = can_fold && !self.expanded_unlinked.contains(&todo_id);
         let aside = item.aside;
         let choices: &[TodoChoice] = match item.kind {
             InboxTodoKind::UserTask => &[TodoChoice::Done],
@@ -2072,15 +2160,9 @@ impl InboxTodoView {
                 this.toggle(todo_id, option, cx);
             }))
         });
-        let todos = self.todos.read(cx);
-        let status = todos.status(item, |asker| {
-            self.assignees.get(&todo_id).is_some_and(|rows| {
-                rows.iter().any(|row| row.busy && &row.asker == asker)
-            })
-        });
         let asks = self.open_asks.get(&todo_id);
         let status_colors = cx.theme().status().clone();
-        v_flex()
+        let card = v_flex()
             .id(SharedString::from(format!("todo-card-{todo_id}")))
             .anchor_scroll(self.plan_links.anchor(todo_id))
             .flex_shrink_0()
@@ -2111,6 +2193,24 @@ impl InboxTodoView {
             .child(
                 h_flex()
                     .gap_2()
+                    .when(can_fold, |row| {
+                        row.child(
+                            div()
+                                .debug_selector(|| format!("todo-unlinked-fold-{todo_id}"))
+                                .child(
+                                    Disclosure::new(
+                                        SharedString::from(format!("todo-unlinked-{todo_id}")),
+                                        !compact,
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if !this.expanded_unlinked.remove(&todo_id) {
+                                            this.expanded_unlinked.insert(todo_id);
+                                        }
+                                        cx.notify();
+                                    })),
+                                ),
+                        )
+                    })
                     .children(self.plan_links.buttons(todo_id))
                     .child(
                         div()
@@ -2126,7 +2226,17 @@ impl InboxTodoView {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .children(self.render_text(todo_id, ItemText::Title, &styles.open_title)),
+                            .map(|title| {
+                                if compact {
+                                    title
+                                        .debug_selector(|| format!("todo-compact-{todo_id}"))
+                                        .truncate()
+                                        .line_clamp(1)
+                                        .child(item.title.clone())
+                                } else {
+                                    title.children(self.render_text(todo_id, ItemText::Title, &styles.open_title))
+                                }
+                            }),
                     )
                     .when_some(status, |row, status| {
                         let color = match status {
@@ -2137,13 +2247,11 @@ impl InboxTodoView {
                         row.child(div().text_xs().text_color(color).child(status.label()))
                     })
                     .children(buttons),
-            )
-            .children(self.render_detail(
-                todo_id,
-                &styles.open_detail,
-                styles.detail_fold_height,
-                cx,
-            ))
+            );
+        if compact {
+            return card;
+        }
+        card.children(self.render_detail(todo_id, &styles.open_detail, styles.detail_fold_height, cx))
             .when_some(
                 item.request
                     .as_ref()
@@ -2216,31 +2324,68 @@ impl InboxTodoView {
             )
     }
 
-    /// The toggle cannot fold the group while one of its items is chosen:
-    /// the choice would then be sent unseen.
-    fn render_folded_group(
+    fn render_groups(
         &self,
-        id: &'static str,
-        title: String,
-        chosen: bool,
-        hint: String,
-        toggle: fn(&mut Self),
+        items: &[TodoItem],
+        choices: Vec<Option<TodoChoice>>,
+        now: DateTime<Utc>,
+        styles: &TextStyles,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let hint_color = cx.theme().colors().text_placeholder;
-        h_flex()
-            .gap_2()
-            .mt_2()
-            .child(
-                Button::new(id, title)
-                    .disabled(chosen)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        toggle(this);
-                        cx.notify();
-                    })),
-            )
-            .child(div().text_xs().text_color(hint_color).child(hint))
-            .into_any_element()
+    ) -> Vec<AnyElement> {
+        let mut groups = BTreeMap::<TodoGroup, Vec<TodoRow>>::new();
+        for (item, choice) in items.iter().zip(choices) {
+            let status = self.status(item, cx);
+            groups
+                .entry(self.group(item, status, now))
+                .or_default()
+                .push(TodoRow { item, status, choice });
+        }
+
+        let colors = cx.theme().colors().clone();
+        let mut elements = Vec::new();
+        for (group, rows) in groups {
+            let (toggle, title, hint) = group.heading();
+            // A Plan update or a new Go can move a selected item while its note is being edited.
+            // Never let the user send a choice hidden in a folded group.
+            let chosen = rows.iter().any(|row| row.choice.is_some());
+            let show = toggle.is_none() || chosen || self.expanded_groups.contains(&group);
+            let header = h_flex().gap_2().mt_2();
+            let header = if let Some(id) = toggle {
+                let label = format!("{} {title} · {}", fold_arrow(show), rows.len());
+                header
+                    .child(
+                        div().debug_selector(|| id.into()).child(
+                            Button::new(id, label)
+                                .disabled(chosen)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !this.expanded_groups.remove(&group) {
+                                        this.expanded_groups.insert(group);
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                    )
+            } else {
+                header.child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(colors.text_muted)
+                        .child(title),
+                )
+            };
+            elements.push(
+                header
+                    .child(div().text_xs().text_color(colors.text_placeholder).child(hint))
+                    .into_any_element(),
+            );
+            if show {
+                for row in rows {
+                    elements.push(self.render_item(row, group, styles, cx).into_any_element());
+                }
+            }
+        }
+        elements
     }
 
     fn render_done(&self, styles: &TextStyles, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2372,10 +2517,8 @@ fn kind_rank(kind: InboxTodoKind) -> u8 {
     }
 }
 
-/// The order Task Overview and `todo list` show open items in: Pick, You
-/// do, Stale, then Off task, each in `todo sort` order with the items added
-/// since last, by id. Not by last update: assigning or sending Go would move
-/// an item to the top.
+/// Task Overview splits the CLI order into groups while preserving the rank
+/// within each one. Sorting by last update would move an item on assignment or Go.
 pub(crate) fn todo_display_key(item: &TodoItem, now: DateTime<Utc>) -> (u8, u32, u64) {
     let group = if item.aside {
         3
@@ -2527,72 +2670,6 @@ impl Render for InboxTodoView {
         let send_label = send_button_label(choices.iter().flatten().copied());
         let chosen_ids = self.chosen_ids(cx);
 
-        let group = |label: &'static str, hint: &'static str| {
-            h_flex()
-                .gap_2()
-                .mt_2()
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(colors.text_muted)
-                        .child(label),
-                )
-                .child(div().text_xs().text_color(colors.text_placeholder).child(hint))
-        };
-        let mut proposals = Vec::new();
-        let mut user_tasks = Vec::new();
-        let mut stale_items = Vec::new();
-        let mut aside_items = Vec::new();
-        let stale_flags: Vec<bool> = items.iter().map(|item| item.is_stale(now)).collect();
-        let aside_count = items.iter().filter(|item| item.aside).count();
-        let stale_count = stale_flags.iter().filter(|stale| **stale).count();
-        // A chosen item moved under Off task (by `todo sort` or the menu), or
-        // gone stale, would otherwise be sent or closed without being seen.
-        let aside_chosen = items
-            .iter()
-            .zip(&choices)
-            .any(|(item, choice)| item.aside && choice.is_some());
-        let stale_chosen = stale_flags
-            .iter()
-            .zip(&choices)
-            .any(|(stale, choice)| *stale && choice.is_some());
-        let show_aside = self.show_aside || aside_chosen;
-        let show_stale = self.show_stale || stale_chosen;
-        for ((item, stale), choice) in items.iter().zip(stale_flags).zip(choices) {
-            let (shown, target) = if item.aside {
-                (show_aside, &mut aside_items)
-            } else if stale {
-                (show_stale, &mut stale_items)
-            } else if item.kind == InboxTodoKind::Proposal {
-                (true, &mut proposals)
-            } else {
-                (true, &mut user_tasks)
-            };
-            if shown {
-                target.push(self.render_item(item, stale, choice, &styles, cx).into_any_element());
-            }
-        }
-        let stale_header = (stale_count > 0).then(|| {
-            self.render_folded_group(
-                "todo-stale-toggle",
-                format!("{} Stale · {stale_count}", fold_arrow(show_stale)),
-                stale_chosen,
-                format!("No update for {} days", STALE_AFTER.num_days()),
-                |this| this.show_stale = !this.show_stale,
-                cx,
-            )
-        });
-        let aside_header = (aside_count > 0).then(|| {
-            self.render_folded_group(
-                "todo-aside-toggle",
-                format!("{} Off task · {aside_count}", fold_arrow(show_aside)),
-                aside_chosen,
-                "Not needed to finish this task".to_string(),
-                |this| this.show_aside = !this.show_aside,
-                cx,
-            )
-        });
         let report = self.last_report.as_ref().map(|report| {
             format!(
                 "Sent: {} requested, {} closed.",
@@ -2656,15 +2733,7 @@ impl Render for InboxTodoView {
                         }),
                 )
             })
-            .when(!proposals.is_empty(), |d| {
-                d.child(group("Pick", "Go to have the agent do it, Skip to drop it"))
-                    .children(proposals)
-            })
-            .when(!user_tasks.is_empty(), |d| {
-                d.child(group("You do", "Done when finished")).children(user_tasks)
-            })
-            .when_some(stale_header, |d, header| d.child(header).children(stale_items))
-            .when_some(aside_header, |d, header| d.child(header).children(aside_items))
+            .children(self.render_groups(&items, choices, now, &styles, cx))
             .child(self.render_done(&styles, cx))
             .into_any_element()
     }
@@ -3894,6 +3963,117 @@ mod tests {
             assert!(todos.choice(1).is_none());
             assert!(todos.choice(2).is_none());
         });
+    }
+
+    fn click_todo_control(cx: &mut VisualTestContext, selector: &'static str) {
+        cx.run_until_parked();
+        let bounds = cx.debug_bounds(selector).expect("To do control");
+        cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn plan_folds_follow_changes_without_hiding_choices_or_you_do(cx: &mut TestAppContext) {
+        use crate::task_overview::{OverviewPlans, PlanPosition};
+
+        let (todos, proposal, user_task, view, cx) = scoped_view(cx);
+        let mut plans = OverviewPlans::default();
+        plans.links.positions.has_active_plan = true;
+        let mut place = |position, cx: &mut VisualTestContext| {
+            plans.links.positions.by_item.insert(proposal, position);
+            plans.links.positions.by_item.insert(user_task, position);
+            view.update(cx, |view, cx| view.set_overview_links(&mut plans, &[], cx));
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("todo-text-2-Title").is_some());
+        };
+
+        place(PlanPosition::Upcoming, cx);
+        assert!(cx.debug_bounds("todo-text-1-Title").is_none());
+        click_todo_control(cx, "todo-upcoming-toggle");
+        assert!(cx.debug_bounds("todo-text-1-Title").is_some());
+        click_todo_control(cx, "todo-upcoming-toggle");
+        assert!(cx.debug_bounds("todo-text-1-Title").is_none());
+
+        place(PlanPosition::Current, cx);
+        assert!(cx.debug_bounds("todo-text-1-Title").is_some());
+        assert!(cx.debug_bounds("todo-upcoming-toggle").is_none());
+        todos.update(cx, |todos, cx| todos.set_choice(proposal, Some(TodoChoice::Skip), cx));
+        place(PlanPosition::Completed, cx);
+        click_todo_control(cx, "todo-completed-toggle");
+        assert!(cx.debug_bounds("todo-text-1-Title").is_some());
+        todos.update(cx, |todos, cx| todos.set_choice(proposal, None, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("todo-text-1-Title").is_none());
+
+        place(PlanPosition::Archived, cx);
+        assert!(cx.debug_bounds("todo-archived-toggle").is_some());
+        assert!(cx.debug_bounds("todo-text-1-Title").is_none());
+        view.update(cx, |view, cx| view.reveal(proposal, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("todo-text-1-Title").is_some());
+        assert!(todos.read_with(cx, |todos, _| todos.choice(proposal).is_none()));
+    }
+
+    #[gpui::test]
+    async fn unlinked_proposals_keep_their_title_and_expand_on_choice(cx: &mut TestAppContext) {
+        let (todos, proposal, _, view, cx) = scoped_view(cx);
+        let mut plans = crate::task_overview::OverviewPlans::default();
+        plans.links.positions.has_active_plan = true;
+        view.update(cx, |view, cx| view.set_overview_links(&mut plans, &[], cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("todo-compact-1").is_some());
+        click_todo_control(cx, "todo-unlinked-fold-1");
+        assert!(cx.debug_bounds("todo-text-1-Title").is_some());
+        click_todo_control(cx, "todo-unlinked-fold-1");
+        assert!(cx.debug_bounds("todo-compact-1").is_some());
+
+        todos.update(cx, |todos, cx| todos.set_choice(proposal, Some(TodoChoice::Go), cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("todo-text-1-Title").is_some());
+        assert!(cx.debug_bounds("todo-unlinked-fold-1").is_none());
+        todos.update(cx, |todos, cx| todos.set_choice(proposal, None, cx));
+        plans.links.positions.has_active_plan = false;
+        view.update(cx, |view, cx| view.set_overview_links(&mut plans, &[], cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("todo-text-1-Title").is_some());
+        assert!(cx.debug_bounds("todo-unlinked-fold-1").is_none());
+    }
+
+    #[gpui::test]
+    async fn only_a_busy_go_holder_moves_the_proposal_to_working(cx: &mut TestAppContext) {
+        let (todos, proposal, _, view, cx) = scoped_view(cx);
+        let set_busy = |busy, cx: &mut VisualTestContext| {
+            let row = super::AssigneeRow {
+                asker: claude("s1"),
+                label: "Claude".into(),
+                icon: None,
+                state_color: None,
+                state_label: "",
+                restoring: false,
+                error: None,
+                status: "",
+                busy,
+            };
+            view.update(cx, |view, cx| {
+                view.set_assignees(HashMap::from([(proposal, vec![row])]), HashMap::new(), cx);
+            });
+            cx.run_until_parked();
+        };
+        set_busy(true, cx);
+        assert!(cx.debug_bounds("todo-working-toggle").is_none());
+        assert!(cx.debug_bounds("todo-text-1-Title").is_some());
+        send_go(&todos, &[proposal], cx);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("todo-working-toggle").is_some());
+        assert!(cx.debug_bounds("todo-text-1-Title").is_none());
+        view.update(cx, |view, cx| view.reveal(proposal, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("todo-text-1-Title").is_some());
+        click_todo_control(cx, "todo-working-toggle");
+        assert!(cx.debug_bounds("todo-text-1-Title").is_none());
+        set_busy(false, cx);
+        assert!(cx.debug_bounds("todo-working-toggle").is_none());
+        assert!(cx.debug_bounds("todo-text-1-Title").is_some());
     }
 
     #[gpui::test]
