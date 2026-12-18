@@ -1595,7 +1595,7 @@ pub(crate) struct InboxTodoView {
     last_report: Option<SendReport>,
     show_done: bool,
     expanded_groups: HashSet<TodoGroup>,
-    expanded_unlinked: HashSet<u64>,
+    expanded_cards: HashSet<u64>,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -1625,7 +1625,7 @@ impl InboxTodoView {
             last_report: None,
             show_done: false,
             expanded_groups: HashSet::new(),
-            expanded_unlinked: HashSet::new(),
+            expanded_cards: HashSet::new(),
             focus_handle: cx.focus_handle(),
             _subscriptions: vec![subscription],
         };
@@ -1665,14 +1665,25 @@ impl InboxTodoView {
         }
     }
 
+    fn compact_by_default(&self, id: u64, group: TodoGroup, status: Option<ItemStatus>) -> bool {
+        match group {
+            TodoGroup::Unlinked => true,
+            TodoGroup::OffTask => {
+                status != Some(ItemStatus::Working)
+                    && self.plan_links.positions.by_item.get(&id) != Some(&PlanPosition::Current)
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn reveal(&mut self, id: u64, cx: &mut Context<Self>) {
         if let Some(item) = self.todos.read(cx).item(id) {
             if item.is_open() {
-                let group = self.group(item, self.status(item, cx), Utc::now());
-                if group == TodoGroup::Unlinked {
-                    self.expanded_unlinked.insert(id);
-                } else {
-                    self.expanded_groups.insert(group);
+                let status = self.status(item, cx);
+                let group = self.group(item, status, Utc::now());
+                self.expanded_groups.insert(group);
+                if self.compact_by_default(id, group, status) {
+                    self.expanded_cards.insert(id);
                 }
             } else {
                 self.show_done = true;
@@ -1688,7 +1699,7 @@ impl InboxTodoView {
         if self.scope != scope {
             self.scope = scope;
             self.expanded_groups.clear();
-            self.expanded_unlinked.clear();
+            self.expanded_cards.clear();
             self.error = None;
             self.last_report = None;
             self.reconcile(window, cx);
@@ -1841,7 +1852,7 @@ impl InboxTodoView {
             }
         }
         self.texts.retain(|key, _| wanted.contains_key(key));
-        self.expanded_unlinked.retain(|id| wanted.contains_key(&(*id, ItemText::Title)));
+        self.expanded_cards.retain(|id| wanted.contains_key(&(*id, ItemText::Title)));
         let shows_detail = |todo_id: &u64| wanted.contains_key(&(*todo_id, ItemText::Detail));
         self.overflowing_details.retain(shows_detail);
         self.expanded_details.retain(shows_detail);
@@ -2139,10 +2150,10 @@ impl InboxTodoView {
         let TodoRow { item, status, choice } = row;
         let stale = group == TodoGroup::Stale;
         let todo_id = item.id;
-        let can_fold = group == TodoGroup::Unlinked
+        let can_fold = self.compact_by_default(todo_id, group, status)
             && choice.is_none()
             && !self.pending_sessions.contains_key(&todo_id);
-        let compact = can_fold && !self.expanded_unlinked.contains(&todo_id);
+        let compact = can_fold && !self.expanded_cards.contains(&todo_id);
         let aside = item.aside;
         let choices: &[TodoChoice] = match item.kind {
             InboxTodoKind::UserTask => &[TodoChoice::Done],
@@ -2196,15 +2207,15 @@ impl InboxTodoView {
                     .when(can_fold, |row| {
                         row.child(
                             div()
-                                .debug_selector(|| format!("todo-unlinked-fold-{todo_id}"))
+                                .debug_selector(|| format!("todo-card-fold-{todo_id}"))
                                 .child(
                                     Disclosure::new(
-                                        SharedString::from(format!("todo-unlinked-{todo_id}")),
+                                        SharedString::from(format!("todo-card-disclosure-{todo_id}")),
                                         !compact,
                                     )
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        if !this.expanded_unlinked.remove(&todo_id) {
-                                            this.expanded_unlinked.insert(todo_id);
+                                        if !this.expanded_cards.remove(&todo_id) {
+                                            this.expanded_cards.insert(todo_id);
                                         }
                                         cx.notify();
                                     })),
@@ -4022,21 +4033,67 @@ mod tests {
         view.update(cx, |view, cx| view.set_overview_links(&mut plans, &[], cx));
         cx.run_until_parked();
         assert!(cx.debug_bounds("todo-compact-1").is_some());
-        click_todo_control(cx, "todo-unlinked-fold-1");
+        click_todo_control(cx, "todo-card-fold-1");
         assert!(cx.debug_bounds("todo-text-1-Title").is_some());
-        click_todo_control(cx, "todo-unlinked-fold-1");
+        click_todo_control(cx, "todo-card-fold-1");
         assert!(cx.debug_bounds("todo-compact-1").is_some());
 
         todos.update(cx, |todos, cx| todos.set_choice(proposal, Some(TodoChoice::Go), cx));
         cx.run_until_parked();
         assert!(cx.debug_bounds("todo-text-1-Title").is_some());
-        assert!(cx.debug_bounds("todo-unlinked-fold-1").is_none());
+        assert!(cx.debug_bounds("todo-card-fold-1").is_none());
         todos.update(cx, |todos, cx| todos.set_choice(proposal, None, cx));
         plans.links.positions.has_active_plan = false;
         view.update(cx, |view, cx| view.set_overview_links(&mut plans, &[], cx));
         cx.run_until_parked();
         assert!(cx.debug_bounds("todo-text-1-Title").is_some());
-        assert!(cx.debug_bounds("todo-unlinked-fold-1").is_none());
+        assert!(cx.debug_bounds("todo-card-fold-1").is_none());
+    }
+
+    #[gpui::test]
+    async fn off_task_cards_follow_plan_progress_and_stay_open_for_choices_and_jumps(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::task_overview::{OverviewPlans, PlanPosition};
+
+        let (todos, proposal, _, view, cx) = scoped_view(cx);
+        todos.update(cx, |todos, cx| {
+            todos.set_aside(proposal, true, cx).expect("set aside");
+        });
+        click_todo_control(cx, "todo-aside-toggle");
+        assert!(cx.debug_bounds("todo-compact-1").is_some());
+        click_todo_control(cx, "todo-card-fold-1");
+        assert!(cx.debug_bounds("todo-text-1-Title").is_some());
+        click_todo_control(cx, "todo-card-fold-1");
+
+        let mut plans = OverviewPlans::default();
+        plans.links.positions.has_active_plan = true;
+        for position in [PlanPosition::Current, PlanPosition::Upcoming] {
+            plans.links.positions.by_item.insert(proposal, position);
+            view.update(cx, |view, cx| view.set_overview_links(&mut plans, &[], cx));
+            cx.run_until_parked();
+            assert_eq!(
+                cx.debug_bounds("todo-text-1-Title").is_some(),
+                position == PlanPosition::Current
+            );
+            assert_eq!(
+                cx.debug_bounds("todo-compact-1").is_some(),
+                position == PlanPosition::Upcoming
+            );
+        }
+
+        click_todo_control(cx, "todo-aside-toggle");
+        todos.update(cx, |todos, cx| todos.set_choice(proposal, Some(TodoChoice::Go), cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("todo-text-1-Title").is_some());
+        assert!(cx.debug_bounds("todo-card-fold-1").is_none());
+        todos.update(cx, |todos, cx| todos.set_choice(proposal, None, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("todo-text-1-Title").is_none());
+        view.update(cx, |view, cx| view.reveal(proposal, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("todo-text-1-Title").is_some());
+        assert!(todos.read_with(cx, |todos, _| todos.choice(proposal).is_none()));
     }
 
     #[gpui::test]
@@ -4074,6 +4131,17 @@ mod tests {
         set_busy(false, cx);
         assert!(cx.debug_bounds("todo-working-toggle").is_none());
         assert!(cx.debug_bounds("todo-text-1-Title").is_some());
+
+        todos.update(cx, |todos, cx| {
+            todos.set_aside(proposal, true, cx).expect("set aside");
+        });
+        click_todo_control(cx, "todo-aside-toggle");
+        assert!(cx.debug_bounds("todo-compact-1").is_some());
+        set_busy(true, cx);
+        assert!(cx.debug_bounds("todo-working-toggle").is_none());
+        assert!(cx.debug_bounds("todo-text-1-Title").is_some());
+        set_busy(false, cx);
+        assert!(cx.debug_bounds("todo-compact-1").is_some());
     }
 
     #[gpui::test]

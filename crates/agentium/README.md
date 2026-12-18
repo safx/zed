@@ -180,6 +180,8 @@ Use a Plan for the sequence of work and a proposal for each outcome the user can
 
 **Working**, **Upcoming**, **Completed steps** and **Archived plans** start folded. Choosing Go or Skip keeps the card visible even if its group changes. Jumping from a Plan opens the target group. Folding leaves the sidebar count, assignments, and CLI order unchanged. Plan grouping works without a Coordinator and leaves Questions and You do items visible. The existing Stale and Off task groups still take precedence.
 
+Inside **Off task**, working items and items linked to current Plan steps show full cards. Other items show one line with the title and actions. Expand a row, select an action or follow a link to the item to see its details.
+
 The **Questions** section lists the `todo ask` questions of the task's agents, assigned or not, with answered ones folded.
 
 PRs include cached entries for closed arenas and manually linked task PRs.
@@ -188,13 +190,15 @@ PRs include cached entries for closed arenas and manually linked task PRs.
 
 When a task has plans, they appear just below its issues. Each plan shows one agent’s goal, approach and ordered steps, optionally grouped. The count is completed steps out of total steps. Expand a step for its Markdown explanation. Each completed step takes one line by default. Click its right-hand arrow to show the full title, explanation, reason and linked Questions and To do items. Collapse the plan to keep current steps, reasons and requests for your attention in view. **New** and **Updated** compare steps against the last expanded view. Changes use stable step ids. The plan keeps its fold setting across restarts.
 
+Named groups open automatically for work in progress, linked **Working** items and unanswered Questions. When no work is running, the first unfinished step’s group opens too. Group headings show the step count, requests for you and waiting or blocked steps. Click a heading to toggle its group. Click a step title to see the details and all linked items. **Expand all** opens every group, step and proposal. **Reset view** restores the automatic layout. These choices last until you switch tasks.
+
 A step can link to any number of Questions or To do items in its task. A person marks a You do item, a checklist marks agent work, and a question mark identifies a Question. Icons use the warning color for open user tasks and questions awaiting an answer. Click a link to go to the existing controls, including folded items. The icon beside the item jumps back to the step.
 
 When several steps in one plan share an item, only one step shows its title and status. In progress takes priority, followed by Waiting or Blocked, then Pending, then Done. The first step in plan order wins a tie. Other steps show a clickable number. Hover over the number to see the title and status.
 
 Bold text marks work in progress or ready for action. Waiting and future work uses regular text. Completed items and answered questions use muted text. A You do item stays in regular text while its step is pending and can remain bold after the step finishes. A requested proposal on a future step becomes bold when its agent starts working on it. Completing an item leaves the plan unchanged.
 
-Each task can have one active plan per Claude Code session, Codex conversation or Codex ACP tab, with or without an issue or Coordinator. Plans survive closing the tab and reopening the app. A closed agent’s plan starts folded and another agent can adopt it after review. A resumed session keeps ownership until someone adopts its plan. Proposals from a peer or the Coordinator appear separately until the owner reviews them. Proposals do not send messages or start agent turns. Agentium stores plans, proposals and the last viewed documents in `plans.json` in its data directory. The [agentium-inbox skill](skills/agentium-inbox/SKILL.md) describes when to maintain plans.
+Each task can have one active plan per Claude Code session, Codex conversation or Codex ACP tab, with or without an issue or Coordinator. Plans survive closing the tab and reopening the app. A closed agent’s plan starts folded and another agent can adopt it after review. A resumed session keeps ownership until someone adopts its plan. Proposals from a peer or the Coordinator appear under **Proposed changes** at the bottom of the plan. Expand the heading to read them. Proposals do not send messages or start agent turns. Agentium stores plans, proposals and the last viewed documents in `plans.json` in its data directory. The [agentium-inbox skill](skills/agentium-inbox/SKILL.md) describes when to maintain plans.
 
 Choose **Archive** on a plan card to put it aside. Open **Archived** under Plans to review the history, including plans from closed tabs. **Unarchive** restores a plan to its original owner. If that owner already has an active plan here, archive the active plan first. Both operations preserve steps, links, proposals and To do assignments. Completing all steps and closing an agent tab leave the plan in the active list. The Coordinator checks active plans only.
 

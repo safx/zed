@@ -7,7 +7,7 @@ use crate::{
 use gpui::{prelude::*, *};
 use markdown::{Markdown, MarkdownElement};
 use std::collections::{HashMap, HashSet};
-use ui::{Disclosure, Tooltip, prelude::*};
+use ui::{Tooltip, prelude::*};
 use uuid::Uuid;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -72,8 +72,16 @@ impl Focusable for TaskOverview {
 
 type StepKey = (Uuid, String);
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum PlanSection {
+    Group(StepKey),
+    Proposals(Uuid),
+}
+
 #[derive(Clone)]
 struct Backlink {
+    view: WeakEntity<TaskOverview>,
+    section: Option<PlanSection>,
     key: StepKey,
     title: String,
     status: Status,
@@ -138,7 +146,7 @@ impl PlanLinks {
             .into_iter()
             .flatten()
             .map(|link| {
-                let anchor = link.anchor.clone();
+                let link = link.clone();
                 let (icon, color, label) = link.status.style();
                 let (icon, color) = if link.status.current() {
                     (icon, color)
@@ -156,8 +164,16 @@ impl PlanLinks {
                     link.title
                 )))
                 .on_click(move |_, window, cx| {
-                    anchor.scroll_to(window, cx);
-                    window.on_next_frame(|window, _| window.refresh());
+                    if let Some(section) = &link.section
+                        && let Some(view) = link.view.upgrade()
+                    {
+                        view.update(cx, |overview, cx| {
+                            overview.plans.sections.insert(section.clone(), true);
+                            overview.plans.expanded.insert(link.key.clone());
+                            cx.notify();
+                        });
+                    }
+                    scroll_to_item(&link.anchor, window);
                 })
                 .into_any_element()
             })
@@ -170,7 +186,9 @@ pub(crate) struct OverviewPlans {
     pub scroll: ScrollHandle,
     pub links: PlanLinks,
     previous_items: HashMap<u64, ScrollAnchor>,
+    sections: HashMap<PlanSection, bool>,
     expanded: HashSet<StepKey>,
+    step_anchors: HashMap<StepKey, ScrollAnchor>,
     markdown: HashMap<StepKey, Entity<Markdown>>,
     baseline: HashMap<Uuid, Document>,
     show_archived: bool,
@@ -290,7 +308,7 @@ impl PlanEmphasis {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum LinkState {
     Question,
     Assumed,
@@ -313,6 +331,10 @@ impl LinkState {
             Self::Resolved(_, TodoOutcome::Skipped) => "Skipped",
             Self::Resolved(_, TodoOutcome::Dismissed) => "Dismissed",
         }
+    }
+
+    fn working(self) -> bool {
+        matches!(self, Self::Proposal(Some(ItemStatus::Working)))
     }
 
     fn needs_user(self) -> bool {
@@ -594,6 +616,21 @@ struct PlanCard<'a> {
 }
 
 impl PlanCard<'_> {
+    fn primary_items(&self, step: &Step) -> impl Iterator<Item = (u64, LinkState)> {
+        step.links.iter().filter_map(|id| {
+            let link = self.links.get(id)?;
+            if link.primary.id != step.id {
+                return None;
+            }
+            Some((*id, link.item.as_ref()?.state))
+        })
+    }
+
+    fn working(&self, step: &Step) -> bool {
+        step.status == Status::InProgress
+            || self.primary_items(step).any(|(_, item)| item.working())
+    }
+
     fn render(
         &self,
         state: &mut OverviewPlans,
@@ -680,6 +717,10 @@ impl PlanCard<'_> {
                                     .child(format!("{done}/{}", document.steps.len())),
                             ),
                     )
+                    .when(
+                        !collapsed && document.steps.iter().any(|step| step.group.is_some()),
+                        |row| row.child(self.expand_all_button(state)),
+                    )
                     .child(
                         div()
                             .flex_none()
@@ -737,17 +778,87 @@ impl PlanCard<'_> {
                 );
             }
         }
+        let next = if document.steps.iter().any(|step| self.working(step)) {
+            None
+        } else {
+            document
+                .steps
+                .iter()
+                .find(|step| step.status != Status::Done)
+        };
+        for steps in document
+            .steps
+            .chunk_by(|left, right| left.group == right.group)
+        {
+            let Some(first) = steps.first() else { continue };
+            let mut section = None;
+            let mut open = true;
+            if let Some(title) = &first.group {
+                if collapsed {
+                    if steps
+                        .iter()
+                        .any(|step| step.status.current() || self.working(step))
+                    {
+                        card = card.child(
+                            div()
+                                .mt_1()
+                                .text_xs()
+                                .text_color(colors.text_muted)
+                                .child(title.clone()),
+                        );
+                    }
+                } else {
+                    let key = PlanSection::Group((id, first.id.clone()));
+                    let working = steps.iter().any(|step| self.working(step));
+                    let questions = steps
+                        .iter()
+                        .flat_map(|step| self.primary_items(step))
+                        .any(|(_, item)| matches!(item, LinkState::Question));
+                    open = state.sections.get(&key).copied().unwrap_or_else(|| {
+                        working
+                            || questions
+                            || next.is_some_and(|step| {
+                                steps.iter().any(|candidate| candidate.id == step.id)
+                            })
+                    });
+                    let header = self.section_header(key.clone(), title, steps.len(), open, cx);
+                    card = card.child(self.group_labels(header, steps, working, &before, open, cx));
+                    section = Some(key);
+                }
+            }
+            for step in steps {
+                if collapsed && !step.status.current() && !self.working(step) {
+                    continue;
+                }
+                let anchor = self.register_step(step, section.as_ref(), state);
+                if open {
+                    card = card.child(self.render_plan_step(step, &before, anchor, state, cx));
+                }
+            }
+        }
         if !plan.proposals.is_empty() {
-            card = card.child(
-                div()
-                    .text_xs()
-                    .text_color(colors.text_accent)
-                    .child(format!("Proposed changes · {}", plan.proposals.len())),
-            );
-            if !collapsed {
+            if collapsed {
+                return card.child(
+                    div()
+                        .text_xs()
+                        .text_color(colors.text_muted)
+                        .child(format!("Proposed changes · {}", plan.proposals.len())),
+                );
+            }
+            let section = PlanSection::Proposals(id);
+            let open = state.sections.get(&section).copied().unwrap_or(false);
+            card = card.child(self.section_header(
+                section,
+                "Proposed changes",
+                plan.proposals.len(),
+                open,
+                cx,
+            ));
+            if open {
                 for proposal in &plan.proposals {
                     card = card.child(
                         div()
+                            .debug_selector(|| format!("plan-proposal-{}", proposal.id))
                             .pl_2()
                             .text_sm()
                             .child(format!("{} · {}", proposal.author, proposal.message)),
@@ -755,53 +866,265 @@ impl PlanCard<'_> {
                 }
             }
         }
-        let mut group = None;
-        for step in &document.steps {
-            if collapsed && !step.status.current() {
-                continue;
+        card
+    }
+
+    fn expand_all_button(&self, state: &OverviewPlans) -> Div {
+        let id = self.plan.id;
+        let steps: Vec<_> = self
+            .plan
+            .document
+            .steps
+            .iter()
+            .map(|step| (id, step.id.clone()))
+            .collect();
+        let mut sections: Vec<_> = self
+            .plan
+            .document
+            .steps
+            .chunk_by(|left, right| left.group == right.group)
+            .filter_map(|group| group.first().filter(|step| step.group.is_some()))
+            .map(|first| PlanSection::Group((id, first.id.clone())))
+            .collect();
+        if !self.plan.proposals.is_empty() {
+            sections.push(PlanSection::Proposals(id));
+        }
+        let expanded = steps.iter().all(|key| state.expanded.contains(key))
+            && sections
+                .iter()
+                .all(|key| state.sections.get(key) == Some(&true));
+        let view = self.view.clone();
+        div()
+            .flex_none()
+            .debug_selector(|| "plan-expand-all".into())
+            .child(
+                Button::new(
+                    SharedString::from(format!("plan-expand-{id}")),
+                    if expanded { "Reset view" } else { "Expand all" },
+                )
+                .label_size(LabelSize::Small)
+                .on_click(move |_, _, cx| {
+                    if let Some(view) = view.upgrade() {
+                        view.update(cx, |overview, cx| {
+                            let plans = &mut overview.plans;
+                            if expanded {
+                                for key in &steps {
+                                    plans.expanded.remove(key);
+                                }
+                                for key in &sections {
+                                    plans.sections.remove(key);
+                                }
+                            } else {
+                                plans.expanded.extend(steps.iter().cloned());
+                                plans
+                                    .sections
+                                    .extend(sections.iter().cloned().map(|key| (key, true)));
+                            }
+                            cx.notify();
+                        });
+                    }
+                }),
+            )
+    }
+
+    fn section_header(
+        &self,
+        section: PlanSection,
+        title: &str,
+        count: usize,
+        open: bool,
+        cx: &App,
+    ) -> Stateful<Div> {
+        let colors = cx.theme().colors();
+        let view = self.view.clone();
+        let name = match &section {
+            PlanSection::Group((_, first)) => format!("plan-group-{first}"),
+            PlanSection::Proposals(_) => "plan-proposals".to_owned(),
+        };
+        h_flex()
+            .id(SharedString::from(format!("{name}-{}", self.plan.id)))
+            .debug_selector(|| name)
+            .border_t_1()
+            .border_color(colors.border_variant)
+            .min_w_0()
+            .py_1()
+            .gap_1()
+            .text_xs()
+            .cursor_pointer()
+            .hover(|row| row.bg(colors.element_hover))
+            .tooltip(Tooltip::text(title.to_owned()))
+            .on_click(move |_, _, cx| {
+                if let Some(view) = view.upgrade() {
+                    view.update(cx, |overview, cx| {
+                        overview.plans.sections.insert(section.clone(), !open);
+                        cx.notify();
+                    });
+                }
+            })
+            .child(
+                Icon::new(if open {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
+                .size(IconSize::Small)
+                .color(Color::Muted),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(title.to_owned()),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(colors.text_muted)
+                    .child(format!("· {count}")),
+            )
+            .child(div().flex_1())
+    }
+
+    fn group_labels(
+        &self,
+        mut header: Stateful<Div>,
+        steps: &[Step],
+        working: bool,
+        before: &Document,
+        open: bool,
+        cx: &App,
+    ) -> Stateful<Div> {
+        let colors = cx.theme().colors();
+        let status = cx.theme().status();
+        if steps.iter().all(|step| step.status == Status::Done) {
+            header = header.text_color(colors.text_muted);
+        }
+        let mut labels = h_flex()
+            .flex_none()
+            .max_w(relative(0.55))
+            .flex_wrap()
+            .justify_end()
+            .gap_x_2()
+            .text_xs()
+            .min_w_0();
+        if !open
+            && steps
+                .iter()
+                .any(|step| change_label(before, step).is_some())
+        {
+            labels = labels.child(div().text_color(colors.text_accent).child("Updated"));
+        }
+        if working {
+            labels = labels.child(div().text_color(colors.text_accent).child("Working"));
+        }
+        for kind in [LinkState::Question, LinkState::YouDo] {
+            let mut ids = steps
+                .iter()
+                .flat_map(|step| self.primary_items(step))
+                .filter(|(_, item)| *item == kind)
+                .map(|(id, _)| id);
+            if let Some(id) = ids.next() {
+                let kind = kind.label();
+                let others = ids.count();
+                let text = if others == 0 {
+                    format!("{kind} #{id}")
+                } else {
+                    format!("{kind} · {}", others + 1)
+                };
+                labels = labels.child(
+                    div()
+                        .debug_selector(|| format!("plan-request-{id}"))
+                        .text_color(status.warning)
+                        .child(text),
+                );
             }
-            if group != step.group.as_ref() {
-                group = step.group.as_ref();
-                if let Some(title) = group {
-                    card = card.child(
-                        div()
-                            .mt_1()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(colors.text_muted)
-                            .child(title.clone()),
-                    );
+        }
+        for (condition, color) in [
+            (Status::Waiting, status.warning),
+            (Status::Blocked, status.error),
+        ] {
+            let mut matches = steps.iter().filter(|step| step.status == condition);
+            if let Some(step) = matches.next() {
+                let count = 1 + matches.count();
+                labels = labels.child(
+                    div()
+                        .debug_selector(|| format!("plan-status-{}", step.id))
+                        .text_color(color)
+                        .child(format!("{} {count}", condition.style().2)),
+                );
+            }
+        }
+        header.child(labels)
+    }
+
+    fn register_step(
+        &self,
+        step: &Step,
+        section: Option<&PlanSection>,
+        state: &mut OverviewPlans,
+    ) -> ScrollAnchor {
+        // A To do can point into a closed group. Keep the same anchor through
+        // the layout that opens the group so the jump lands on the step.
+        let key = (self.plan.id, step.id.clone());
+        let anchor = state
+            .step_anchors
+            .entry(key.clone())
+            .or_insert_with(|| ScrollAnchor::for_handle(state.scroll.clone()))
+            .clone();
+        for &id in &step.links {
+            if self.links.get(&id).is_some_and(|link| link.item.is_some()) {
+                state.item_anchor(id);
+                if !self.plan.archived {
+                    state.links.steps.entry(id).or_default().push(Backlink {
+                        key: key.clone(),
+                        section: section.cloned(),
+                        view: self.view.clone(),
+                        title: format!("{} · {}", self.name, step.title),
+                        status: step.status,
+                        anchor: anchor.clone(),
+                    });
                 }
             }
-            card = card.child(self.render_plan_step(step, &before, state, cx));
         }
-        card
+        anchor
     }
 
     fn render_plan_step(
         &self,
         step: &Step,
         before: &Document,
+        anchor: ScrollAnchor,
         state: &mut OverviewPlans,
         cx: &mut App,
     ) -> AnyElement {
         let plan = self.plan;
         let collapsed = self.collapsed;
-        let owner = self.name;
         let key = (plan.id, step.id.clone());
         let expanded = !collapsed && state.expanded.contains(&key);
         let done = step.status == Status::Done;
-        let folded = done && !expanded;
-        let has_details = step.description.is_some()
+        let grouped = step.group.is_some() && !collapsed;
+        let folded = !expanded && !collapsed && (done || grouped);
+        let has_details = grouped
+            || step.description.is_some()
             || (done && (step.reason.is_some() || !step.links.is_empty()));
-        let anchor = ScrollAnchor::for_handle(state.scroll.clone());
         let colors = cx.theme().colors().clone();
-        let (icon, color, label) = step.status.style();
-        let (text_color, weight) = step.status.emphasis().text_style(cx.theme());
+        let working = self.working(step);
+        let (icon, color, label) = match step.status {
+            Status::Pending if working => Status::InProgress.style(),
+            status => status.style(),
+        };
+        let emphasis = if working {
+            PlanEmphasis::Active
+        } else {
+            step.status.emphasis()
+        };
+        let (text_color, weight) = emphasis.text_style(cx.theme());
         // Keep the controls centered on the first line when the title wraps.
         let line_height = rems_from_px(23_f32);
         let first_line = || h_flex().flex_none().h(line_height).justify_center();
         let mut title = h_flex()
+            .id("plan-step-title")
             .gap_1()
             .items_start()
             .line_height(line_height)
@@ -828,31 +1151,62 @@ impl PlanCard<'_> {
             .when_some(change_label(before, step), |row, change| {
                 row.child(div().text_xs().child(change))
             })
-            .when(step.status.current(), |row| {
-                row.child(div().text_xs().child(label))
-            });
+            .when(
+                step.status.current() && !(grouped && step.status == Status::InProgress),
+                |row| row.child(div().text_xs().child(label)),
+            );
+        if grouped && folded {
+            let user = self
+                .primary_items(step)
+                .any(|(_, item)| item == LinkState::YouDo);
+            let count = self
+                .primary_items(step)
+                .filter(|(_, item)| matches!(item, LinkState::Proposal(_)) && !item.working())
+                .count();
+            if user {
+                title = title.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().status().warning)
+                        .child("You do"),
+                );
+            } else if count > 0 {
+                title = title.child(
+                    div()
+                        .text_xs()
+                        .text_color(colors.text_muted)
+                        .child(format!("To do {count}")),
+                );
+            }
+        }
         if has_details && !collapsed {
             let toggle = key.clone();
             let overview = self.view.clone();
-            let disclosure = Disclosure::new(
-                SharedString::from(format!("plan-detail-{}-{}", plan.id, step.id)),
-                expanded,
-            )
-            .tooltip(Tooltip::text("Show or hide step details"))
-            .on_click(move |_, _, cx| {
-                if let Some(overview) = overview.upgrade() {
-                    overview.update(cx, |overview, cx| {
-                        if !overview.plans.expanded.remove(&toggle) {
-                            overview.plans.expanded.insert(toggle.clone());
-                        }
-                        cx.notify();
-                    });
-                }
-            });
+            title = title
+                .cursor_pointer()
+                .hover(|row| row.bg(colors.element_hover))
+                .on_click(move |_, _, cx| {
+                    if let Some(overview) = overview.upgrade() {
+                        overview.update(cx, |overview, cx| {
+                            if !overview.plans.expanded.remove(&toggle) {
+                                overview.plans.expanded.insert(toggle.clone());
+                            }
+                            cx.notify();
+                        });
+                    }
+                });
             title = title.child(
                 first_line()
                     .debug_selector(|| format!("plan-disclosure-{}", step.id))
-                    .child(disclosure),
+                    .child(
+                        Icon::new(if expanded {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .size(IconSize::Small)
+                        .color(Color::Muted),
+                    ),
             );
         }
         let mut row = v_flex()
@@ -864,7 +1218,13 @@ impl PlanCard<'_> {
                 plan.id, step.id
             )))
             .debug_selector(|| format!("plan-step-{}", step.id))
-            .anchor_scroll(Some(anchor.clone()))
+            .anchor_scroll(Some(anchor))
+            .when(working, |row| {
+                row.bg(colors.text_accent.opacity(0.10))
+                    .border_l_2()
+                    .border_color(colors.text_accent)
+                    .rounded_sm()
+            })
             .child(title)
             .when_some(step.reason.as_ref().filter(|_| !folded), |row, reason| {
                 row.child(
@@ -910,15 +1270,11 @@ impl PlanCard<'_> {
                 continue;
             };
             let target = state.item_anchor(id);
-            if !plan.archived {
-                state.links.steps.entry(id).or_default().push(Backlink {
-                    key: key.clone(),
-                    title: format!("{owner} · {}", step.title),
-                    status: step.status,
-                    anchor: anchor.clone(),
-                });
-            }
-            if folded || (collapsed && !item.state.needs_user()) {
+            let preview =
+                primary && (item.state.working() || matches!(item.state, LinkState::Question));
+            if (folded && !(grouped && preview))
+                || (collapsed && !item.state.needs_user() && !preview)
+            {
                 continue;
             }
             let button = self.link_button(step, id, item, target);
@@ -954,7 +1310,9 @@ impl PlanCard<'_> {
                             .truncate()
                             .child(item.title.clone()),
                     )
-                    .child(item.state.label()),
+                    .when(!(grouped && folded && item.state.working()), |row| {
+                        row.child(item.state.label())
+                    }),
             );
         }
         if !references.is_empty() {
@@ -1013,8 +1371,9 @@ mod tests {
     };
     use crate::InboxAsker;
     use gpui::{
-        AppContext as _, Context, Entity, FontWeight, IntoElement, Modifiers, ParentElement as _,
-        Render, Styled, Subscription, TestAppContext, VisualTestContext, WeakEntity, Window, px,
+        AppContext as _, Context, Entity, FontWeight, InteractiveElement, IntoElement, Modifiers,
+        ParentElement as _, Render, Styled, Subscription, TestAppContext, VisualTestContext,
+        WeakEntity, Window, px,
     };
     use ui::{Color, IconName};
     use uuid::Uuid;
@@ -1155,6 +1514,8 @@ mod tests {
                         state: match id {
                             2102 => LinkState::Proposal(Some(ItemStatus::Working)),
                             2086 => LinkState::Answered,
+                            1141 => LinkState::YouDo,
+                            2192 => LinkState::Proposal(None),
                             _ => LinkState::Question,
                         },
                     })
@@ -1181,7 +1542,18 @@ mod tests {
                         return column;
                     }
                 }
-                column.child(card.render(state, toggle, archive, cx))
+                let column = column.child(card.render(state, toggle, archive, cx));
+                let backlinks = state.links.buttons(1141);
+                if backlinks.is_empty() {
+                    column
+                } else {
+                    column.child(
+                        ui::h_flex()
+                            .debug_selector(|| "plan-backlink-1141".into())
+                            .children(backlinks)
+                            .w(px(20.)),
+                    )
+                }
             })
         }
     }
@@ -1370,6 +1742,126 @@ mod tests {
         assert!(cx.debug_bounds("plan-ref-score-2102").is_some());
         assert!(cx.debug_bounds("plan-full-compare-2102").is_some());
         assert!(cx.debug_bounds("plan-full-compare-2086").is_some());
+    }
+
+    #[gpui::test]
+    async fn grouped_plan_focuses_on_work_and_keeps_requests_and_proposals_reachable(
+        cx: &mut TestAppContext,
+    ) {
+        let (example, cx) = open_plan(
+            cx,
+            serde_json::json!([
+                {"group":"Before merge","id":"check","status":"pending","title":"Check design","links":[2086]},
+                {"group":"Before merge","id":"fix","status":"pending","title":"Fix display","links":[2102,2192]},
+                {"group":"Release","id":"measure","status":"pending","title":"Measure","links":[1141]},
+                {"group":"Separate PR for checks that can wait until after this release","id":"timeout","status":"blocked","title":"Add timeout","reason":"Waiting for API"},
+                {"group":"Before merge","id":"audit","status":"pending","title":"Reconcile","links":[2102]},
+                {"group":"Finished","id":"build","status":"done","title":"Build"}
+            ]),
+        );
+        example.update(cx, |example, cx| {
+            example.plan.proposals.push(crate::task_plan::Suggestion {
+                id: Uuid::nil(),
+                author: "Task Coordinator".into(),
+                revision: 1,
+                message: "Confirm the design".into(),
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        let proposal = "plan-proposal-00000000-0000-0000-0000-000000000000";
+        assert!(cx.debug_bounds("plan-step-check").is_some());
+        assert!(cx.debug_bounds("plan-full-check-2086").is_none());
+        assert!(cx.debug_bounds("plan-full-fix-2102").is_some());
+        assert!(cx.debug_bounds("plan-full-fix-2192").is_none());
+        assert!(cx.debug_bounds("plan-request-1141").is_some());
+        let blocked = cx
+            .debug_bounds("plan-status-timeout")
+            .expect("blocked label");
+        let group = cx.debug_bounds("plan-group-timeout").expect("long group");
+        let short = cx.debug_bounds("plan-group-build").expect("short group");
+        assert!(blocked.right() <= group.right());
+        assert_eq!(group.size.height, short.size.height);
+        for step in [
+            "plan-step-audit",
+            "plan-step-measure",
+            "plan-step-timeout",
+            "plan-step-build",
+            proposal,
+        ] {
+            assert!(cx.debug_bounds(step).is_none(), "{step}");
+        }
+        let suggestions = cx.debug_bounds("plan-proposals").expect("proposal toggle");
+        assert!(
+            suggestions.top()
+                >= cx
+                    .debug_bounds("plan-group-build")
+                    .expect("last group")
+                    .bottom()
+        );
+        toggle_step(cx, "plan-proposals");
+        assert!(cx.debug_bounds(proposal).is_some());
+        toggle_step(cx, "plan-proposals");
+        toggle_step(cx, "plan-title-fix");
+        assert!(cx.debug_bounds("plan-full-fix-2192").is_some());
+        toggle_step(cx, "plan-group-check");
+        assert!(cx.debug_bounds("plan-step-fix").is_none());
+        toggle_step(cx, "plan-group-audit");
+        assert!(cx.debug_bounds("plan-step-audit").is_some());
+        assert!(cx.debug_bounds("plan-step-fix").is_none());
+        toggle_step(cx, "plan-expand-all");
+        assert!(cx.debug_bounds("plan-step-build").is_some());
+        assert!(cx.debug_bounds("plan-ref-audit-2102").is_some());
+        assert!(cx.debug_bounds("plan-full-check-2086").is_some());
+        assert!(cx.debug_bounds(proposal).is_some());
+        toggle_step(cx, "plan-expand-all");
+        assert!(cx.debug_bounds("plan-step-build").is_none());
+        assert!(cx.debug_bounds("plan-full-fix-2102").is_some());
+        assert!(cx.debug_bounds("plan-full-fix-2192").is_none());
+        assert!(cx.debug_bounds(proposal).is_none());
+
+        toggle_step(cx, "plan-proposals");
+        toggle_step(cx, "plan-heading-00000000-0000-0000-0000-000000000000");
+        assert!(cx.debug_bounds(proposal).is_none());
+        assert!(cx.debug_bounds("plan-full-fix-2102").is_some());
+        assert!(cx.debug_bounds("plan-step-check").is_none());
+        assert!(cx.debug_bounds("plan-step-timeout").is_some());
+    }
+
+    #[gpui::test]
+    async fn default_groups_follow_work_and_backlinks_open_both_levels(cx: &mut TestAppContext) {
+        let (example, cx) = open_plan(
+            cx,
+            serde_json::json!([
+                {"group":"A","id":"done","status":"done","title":"Done"},
+                {"group":"B","id":"first","status":"pending","title":"First"},
+                {"group":"C","id":"second","status":"pending","title":"Second","links":[1141]},
+                {"group":"D","id":"ask","status":"pending","title":"Decision","links":[11]}
+            ]),
+        );
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("plan-step-done").is_none());
+        assert!(cx.debug_bounds("plan-step-first").is_some());
+        assert!(cx.debug_bounds("plan-step-second").is_none());
+        assert!(cx.debug_bounds("plan-full-ask-11").is_some());
+        toggle_step(cx, "plan-backlink-1141");
+        assert!(cx.debug_bounds("plan-full-second-1141").is_some());
+        example.update(cx, |example, cx| {
+            example
+                .plan
+                .document
+                .steps
+                .first_mut()
+                .expect("first step")
+                .status = Status::InProgress;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("plan-step-done").is_some());
+        assert!(cx.debug_bounds("plan-step-first").is_none());
+        assert!(cx.debug_bounds("plan-full-second-1141").is_some());
+        assert!(cx.debug_bounds("plan-full-ask-11").is_some());
     }
 
     #[gpui::test]
