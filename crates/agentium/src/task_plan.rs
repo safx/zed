@@ -44,6 +44,29 @@ pub(crate) struct Step {
     pub links: Vec<u64>,
 }
 
+impl Step {
+    pub(crate) fn group_title(&self) -> Option<&str> {
+        let mut title = self.group.as_deref()?.trim();
+        // A version like 1.69.1 or a duration like 3日間 is part of the name.
+        let digit = |character: char| matches!(character, '0'..='9' | '０'..='９');
+        let rest = title.trim_start_matches(digit);
+        if rest.len() < title.len() {
+            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                title = rest.trim_start();
+            } else if let Some(name) = rest.strip_prefix(['.', '．', '、', ')', '）', ':', '：'])
+                && !name.starts_with(digit)
+            {
+                title = name.trim_start();
+            }
+        }
+        (!title.is_empty()).then_some(title)
+    }
+
+    fn normalize_group(&mut self) {
+        self.group = self.group_title().map(str::to_owned);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Document {
@@ -53,6 +76,11 @@ pub(crate) struct Document {
 }
 
 impl Document {
+    pub(crate) fn groups(&self) -> impl Iterator<Item = &[Step]> {
+        self.steps
+            .chunk_by(|left, right| left.group_title() == right.group_title())
+    }
+
     fn validate(&self) -> Result<()> {
         ensure!(
             !self.goal.trim().is_empty() && !self.approach.trim().is_empty(),
@@ -160,8 +188,9 @@ impl StepInsertion {
                 index + 1
             }
         };
-        let step: Step =
+        let mut step: Step =
             serde_json::from_value(Value::Object(self.step)).context("Invalid inserted step")?;
+        step.normalize_group();
         ensure!(
             document.step(&step.id).is_none(),
             "Step {} already exists",
@@ -204,6 +233,7 @@ impl StepPatch {
         }
         if let Some(group) = self.group {
             step.group = group;
+            step.normalize_group();
         }
         if let Some(description) = self.description {
             step.description = description;
@@ -588,8 +618,15 @@ impl Plans {
                 bail!("Not a document change")
             }
             Command::Set {
-                document, resolve, ..
-            } => (document, resolve, None),
+                mut document,
+                resolve,
+                ..
+            } => {
+                for step in &mut document.steps {
+                    step.normalize_group();
+                }
+                (document, resolve, None)
+            }
             Command::Patch {
                 patch,
                 resolve,
@@ -871,6 +908,68 @@ mod tests {
             "type": "plan_patch", "id": plan.id, "revision": plan.revision,
             "patch": changes, "resolve": resolve
         }))?)
+    }
+
+    #[test]
+    fn numbered_groups_are_cleaned_on_write_and_displayed_without_editing_old_plans() -> Result<()>
+    {
+        let mut document = document()?;
+        let dev = document.steps.first_mut().context("dev")?;
+        for (group, title) in [
+            ("1　次に進めること", Some("次に進めること")),
+            ("２．マージまで", Some("マージまで")),
+            ("10) Release", Some("Release")),
+            ("1.69.1 の確認", Some("1.69.1 の確認")),
+            ("3日間の観測", Some("3日間の観測")),
+            ("123", None),
+        ] {
+            dev.group = Some(group.into());
+            assert_eq!(dev.group_title(), title);
+            assert_eq!(dev.group.as_deref(), Some(group));
+        }
+
+        dev.group = Some("1　Upgrade".into());
+        let mut plans = Plans::default();
+        let owner = agent(Uuid::new_v4());
+        let open = HashSet::new();
+        let links = HashSet::from([10, 11, 12]);
+        let plan = plans
+            .change(&owner, set(None, document), &open, &links)?
+            .plan;
+        assert_eq!(
+            plan.document.step("dev").context("dev")?.group.as_deref(),
+            Some("Upgrade")
+        );
+        let edit = patch(
+            &plan,
+            json!({
+                "steps":[{"id":"monitor","group":"2. Monitor"}],
+                "insert":[{"after":"monitor","step":{"id":"verify","title":"Verify","status":"pending","group":"２　Monitor"}}]
+            }),
+            &[],
+        )?;
+        let updated = plans.change(&owner, edit, &open, &links)?.plan;
+        for id in ["monitor", "verify"] {
+            assert_eq!(
+                updated
+                    .document
+                    .step(id)
+                    .context("new group")?
+                    .group
+                    .as_deref(),
+                Some("Monitor")
+            );
+        }
+        assert_eq!(
+            updated
+                .document
+                .groups()
+                .nth(1)
+                .context("joined group")?
+                .len(),
+            2
+        );
+        Ok(())
     }
 
     #[test]
