@@ -1537,12 +1537,12 @@ enum ItemText {
 
 /// The To do list of one task (or task-less arena) in Task Overview.
 pub(crate) struct InboxTodoView {
-    pub(crate) plan_links: crate::task_overview::PlanLinks,
+    plan_links: crate::task_overview::PlanLinks,
     todos: Entity<InboxTodos>,
     scope: TodoScope,
     assignees: HashMap<u64, Vec<AssigneeRow>>,
     pending_sessions: HashMap<u64, PendingSession>,
-    pending_questions: Vec<PendingQuestion>,
+    open_asks: HashMap<u64, Vec<OpenAsk>>,
     /// Shown items' titles and details, kept across renders because the
     /// user's text selection lives in the entity.
     texts: HashMap<(u64, ItemText), Entity<Markdown>>,
@@ -1576,7 +1576,7 @@ impl InboxTodoView {
             plan_links: Default::default(),
             assignees: HashMap::new(),
             pending_sessions: HashMap::new(),
-            pending_questions: Vec::new(),
+            open_asks: HashMap::new(),
             texts: HashMap::new(),
             overflowing_details: HashSet::new(),
             expanded_details: HashSet::new(),
@@ -1629,16 +1629,34 @@ impl InboxTodoView {
         }
     }
 
-    /// Called by the overview on every render, like `set_assignees`.
-    pub(crate) fn set_pending_questions(
+    pub(crate) fn set_overview_links(
         &mut self,
-        pending_questions: Vec<PendingQuestion>,
+        plans: &mut crate::task_overview::OverviewPlans,
+        pending_questions: &[PendingQuestion],
         cx: &mut Context<Self>,
-    ) {
-        if self.pending_questions != pending_questions {
-            self.pending_questions = pending_questions;
+    ) -> HashSet<u64> {
+        let items = self.todos.read(cx).items();
+        let mut requests = HashMap::new();
+        let mut question_ids = HashSet::new();
+        for item in items.iter().filter(|item| item.is_open() && self.scope.contains(item)) {
+            let asks = open_asks(item, items, pending_questions);
+            if asks.is_empty() {
+                continue;
+            }
+            for ask in &asks {
+                plans.item_anchor(ask.id());
+                if let OpenAsk::Question { id, .. } = ask {
+                    question_ids.insert(*id);
+                }
+            }
+            requests.insert(item.id, asks);
+        }
+        self.plan_links = plans.links.clone();
+        if self.open_asks != requests {
+            self.open_asks = requests;
             cx.notify();
         }
+        question_ids
     }
 
     pub(crate) fn set_error(&mut self, error: Option<String>, cx: &mut Context<Self>) {
@@ -2060,7 +2078,7 @@ impl InboxTodoView {
                 rows.iter().any(|row| row.busy && &row.asker == asker)
             })
         });
-        let asks = open_asks(item, todos.items(), &self.pending_questions);
+        let asks = self.open_asks.get(&todo_id);
         let status_colors = cx.theme().status().clone();
         v_flex()
             .id(SharedString::from(format!("todo-card-{todo_id}")))
@@ -2139,7 +2157,7 @@ impl InboxTodoView {
                     )
                 },
             )
-            .when(!asks.is_empty(), |d| {
+            .when_some(asks, |d, asks| {
                 d.child(
                     h_flex()
                         .flex_wrap()
@@ -2158,11 +2176,23 @@ impl InboxTodoView {
                         )
                         .children(asks.iter().map(|ask| {
                             let id = ask.id();
+                            let user_task = matches!(ask, OpenAsk::UserTask { .. });
                             div()
                                 .id(("open-ask", id))
                                 .debug_selector(|| format!("todo-open-ask-{todo_id}-{id}"))
                                 .flex_none()
                                 .tooltip(ui::Tooltip::text(ask.describe()))
+                                .when_some(self.plan_links.anchor(id), |number, target| {
+                                    number
+                                        .cursor_pointer()
+                                        .hover(|number| number.underline())
+                                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                            if user_task {
+                                                this.reveal(id, cx);
+                                            }
+                                            crate::task_overview::scroll_to_item(&target, window);
+                                        }))
+                                })
                                 .child(format!("#{id}"))
                         })),
                 )
@@ -3756,8 +3786,9 @@ mod tests {
                     asker: claude("s1"),
                     question: "Which branch should receive the changes before approval?".into(),
                 })
-                .collect();
-            view.set_pending_questions(questions, cx);
+                .collect::<Vec<_>>();
+            let mut plans = crate::task_overview::OverviewPlans::default();
+            view.set_overview_links(&mut plans, &questions, cx);
         });
         cx.simulate_resize(gpui::size(gpui::px(360.), gpui::px(600.)));
         cx.run_until_parked();
@@ -3770,6 +3801,99 @@ mod tests {
         assert!(first.size.width < gpui::px(60.));
         assert!(last.top() > first.top());
         assert_eq!(last.size.height, first.size.height);
+    }
+
+    #[gpui::test]
+    async fn open_request_numbers_scroll_to_questions_and_folded_tasks_without_a_plan(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::task_overview::OverviewPlans;
+        use gpui::{Context, Modifiers, Window, div, point, prelude::*, px, size};
+
+        struct Overview {
+            plans: OverviewPlans,
+            view: Entity<InboxTodoView>,
+        }
+
+        impl Render for Overview {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                ui::v_flex()
+                    .id("overview")
+                    .size_full()
+                    .track_scroll(&self.plans.scroll)
+                    .overflow_y_scroll()
+                    .child(
+                        div()
+                            .id("question")
+                            .anchor_scroll(self.plans.links.anchor(40))
+                            .flex_none()
+                            .h(px(400.))
+                            .child("JST or UTC?"),
+                    )
+                    .child(self.view.clone())
+                    .child(div().flex_none().h(px(400.)))
+            }
+        }
+
+        init(cx);
+        let todos = store(cx);
+        todos.update(cx, |todos, cx| {
+            let mut next_id = 1;
+            let proposal = session_draft(InboxTodoKind::Proposal, "Implement", "s1", false);
+            let user_task = session_draft(InboxTodoKind::UserTask, "Choose the format", "s1", false);
+            todos.add(proposal, &mut next_id, cx).expect("proposal");
+            let id = todos.add(user_task, &mut next_id, cx).expect("user task");
+            todos.item_mut(id).expect("user task").aside = true;
+        });
+        let (overview, cx) = cx.add_window_view(|window, cx| {
+            let mut plans = OverviewPlans::default();
+            let scope = TodoScope {
+                arena_paths: vec![PathBuf::from("/src/zed")],
+                ..Default::default()
+            };
+            let view = cx.new(|cx| InboxTodoView::new(todos.clone(), scope, window, cx));
+            let questions = [
+                PendingQuestion { id: 40, asker: claude("s1"), question: "JST or UTC?".into() },
+                PendingQuestion { id: 41, asker: claude("s2"), question: "Retry?".into() },
+            ];
+            let requested = view.update(cx, |view, cx| {
+                view.set_overview_links(&mut plans, &questions, cx)
+            });
+            assert_eq!(requested, std::collections::HashSet::from([40]));
+            Overview { plans, view }
+        });
+        cx.simulate_resize(size(px(480.), px(360.)));
+        cx.run_until_parked();
+        let scroll = overview.read_with(cx, |overview, _| overview.plans.scroll.clone());
+        let click = |cx: &mut VisualTestContext, selector| {
+            scroll.set_offset(point(px(0.), px(-400.)));
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            let number = cx.debug_bounds(selector).expect("open request number");
+            cx.simulate_click(number.center(), Modifiers::none());
+            cx.run_until_parked();
+            // The first frame schedules the scroll after layout. The next applies it.
+            for _ in 0..2 {
+                cx.update(|window, cx| window.simulate_next_frame(cx));
+                cx.run_until_parked();
+            }
+        };
+        assert!(cx.debug_bounds("todo-text-2-Title").is_none());
+        click(cx, "todo-open-ask-1-2");
+        let title = cx.debug_bounds("todo-text-2-Title").expect("revealed Off task item");
+        assert!(
+            title.top() >= px(0.) && title.top() < px(40.),
+            "title {title:?}, scroll {:?}, maximum {:?}",
+            scroll.offset(),
+            scroll.max_offset()
+        );
+        assert!(scroll.offset().y < px(-400.));
+        click(cx, "todo-open-ask-1-40");
+        assert_eq!(scroll.offset().y, px(0.));
+        todos.read_with(cx, |todos, _| {
+            assert!(todos.choice(1).is_none());
+            assert!(todos.choice(2).is_none());
+        });
     }
 
     #[gpui::test]

@@ -10367,6 +10367,8 @@ impl AgentiumApp {
                 );
             }
         }
+        // A proposal may refer to a question even after its agent moved to another arena.
+        let (todos, requested_questions) = self.render_scope_todos(scope, overview, window, cx);
         // One pass over the questions keeps them in the order they were
         // asked, and lists once a question whose tab closed while its session
         // went on in another tab.
@@ -10375,6 +10377,7 @@ impl AgentiumApp {
             .iter()
             .filter(|question| {
                 question_askers.contains_key(&question.id)
+                    || requested_questions.contains(&question.id)
                     || (question.hub_task.is_some() && question.hub_task == overview_task_id
                         && overview.plans.links.anchor(question.id).is_some())
                     || (question.live_tab().is_none()
@@ -10412,7 +10415,7 @@ impl AgentiumApp {
             content = content.children(questions_section.drain(..));
         }
         content = content.child(overview_section_header("To do", &colors));
-        content = content.child(self.render_scope_todos(scope, overview, window, cx));
+        content = content.child(todos);
         content = content.children(questions_section);
         content.into_any_element()
     }
@@ -10719,7 +10722,7 @@ impl AgentiumApp {
         overview: &mut task_overview::TaskOverview,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> (AnyElement, HashSet<u64>) {
         let todo_scope = self.todo_scope_for_overview(scope, cx);
         let view = match overview.todo_view.clone() {
             Some(view) => {
@@ -10752,12 +10755,11 @@ impl AgentiumApp {
             pending_sessions.entry(*todo_id).or_default().error = Some(error.clone());
         }
         let pending_questions = self.pending_questions();
-        view.update(cx, |view, cx| {
-            view.plan_links = overview.plans.links.clone();
+        let requested_questions = view.update(cx, |view, cx| {
             view.set_assignees(assignees, pending_sessions, cx);
-            view.set_pending_questions(pending_questions, cx);
+            view.set_overview_links(&mut overview.plans, &pending_questions, cx)
         });
-        view.into_any_element()
+        (view.into_any_element(), requested_questions)
     }
 
     /// Unanswered `todo ask` questions, for To do to show beside the

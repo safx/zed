@@ -178,6 +178,15 @@ impl OverviewPlans {
     }
 }
 
+pub(crate) fn scroll_to_item(target: &ScrollAnchor, window: &mut Window) {
+    let target = target.clone();
+    // Folded groups have no anchor position until their next layout.
+    window.on_next_frame(move |window, cx| {
+        target.scroll_to(window, cx);
+        window.on_next_frame(|window, _| window.refresh());
+    });
+}
+
 impl Status {
     fn link_priority(self) -> u8 {
         match self {
@@ -946,12 +955,7 @@ impl PlanCard<'_> {
                         }
                         cx.notify();
                     });
-                    let target = target.clone();
-                    // Folded groups have no anchor position until their next layout.
-                    window.on_next_frame(move |window, cx| {
-                        target.scroll_to(window, cx);
-                        window.on_next_frame(|window, _| window.refresh());
-                    });
+                    scroll_to_item(&target, window);
                 }
             })
     }
