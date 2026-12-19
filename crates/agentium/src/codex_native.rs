@@ -364,9 +364,9 @@ impl Tracker {
             && self.pending.as_ref() == message.get("id")
         {
             self.pending = None;
-            let previous = self.previous.take();
+            let previous = self.previous.take().unwrap_or_default();
             if message.get("error").is_some() {
-                self.state = previous.unwrap_or_default();
+                self.state = previous;
                 return Ok(());
             }
             let result = &message["result"];
@@ -377,41 +377,59 @@ impl Tracker {
                 );
             }
             let thread = &result["thread"];
-            if thread["ephemeral"] == true
-                || thread["canAcceptDirectInput"] == false
-                || thread["parentThreadId"].is_string()
-            {
+            // The TUI also resumes subagents to read their history. Only the
+            // reply identifies the parent, which still owns this tab's CLI calls.
+            if let Some(parent) = thread["parentThreadId"].as_str() {
+                if let Ok(parent) = parent.parse::<Uuid>()
+                    && previous.thread_id == Some(parent)
+                {
+                    self.state = previous;
+                }
+                return Ok(());
+            }
+            if thread["ephemeral"] == true || thread["canAcceptDirectInput"] == false {
                 return Ok(());
             }
             self.state.thread_id = thread["id"].as_str().and_then(|id| id.parse().ok());
             self.state.persisted = self.resuming;
             self.state.model = result["model"].as_str().map(str::to_owned);
-            self.update_status(&thread["status"]);
+            self.state.update_status(&thread["status"]);
             return Ok(());
         }
+        // The parent can finish a turn or close while a resume is in flight.
+        self.previous
+            .as_mut()
+            .unwrap_or(&mut self.state)
+            .observe_notification(message);
+        Ok(())
+    }
+}
+
+impl State {
+    fn observe_notification(&mut self, message: &Value) {
         let params = &message["params"];
-        let Some(thread) = self.state.thread_id else {
-            return Ok(());
+        let Some(thread) = self.thread_id else {
+            return;
         };
         if params["threadId"]
             .as_str()
             .and_then(|id| id.parse::<Uuid>().ok())
             != Some(thread)
         {
-            return Ok(());
+            return;
         }
         match message["method"].as_str() {
             Some("thread/status/changed") => self.update_status(&params["status"]),
-            Some("thread/closed") => self.state = State::default(),
+            Some("thread/closed") => *self = State::default(),
             Some("thread/settings/updated") => {
-                self.state.model = params["threadSettings"]["model"]
+                self.model = params["threadSettings"]["model"]
                     .as_str()
                     .map(str::to_owned);
             }
             Some("turn/started") => {
-                self.state.persisted = true;
-                self.state.turn_id = params["turn"]["id"].as_str().map(str::to_owned);
-                self.state.source = self.state.turn_id.as_ref().map(|turn| {
+                self.persisted = true;
+                self.turn_id = params["turn"]["id"].as_str().map(str::to_owned);
+                self.source = self.turn_id.as_ref().map(|turn| {
                     Arc::new(crate::task_coordinator::Source {
                         turn: turn.clone(),
                         request: String::new(),
@@ -419,10 +437,8 @@ impl Tracker {
                     })
                 });
             }
-            Some("item/completed")
-                if self.state.turn_id.as_deref() == params["turnId"].as_str() =>
-            {
-                if let Some(source) = self.state.source.as_mut()
+            Some("item/completed") if self.turn_id.as_deref() == params["turnId"].as_str() => {
+                if let Some(source) = self.source.as_mut()
                     && let Some((role, text)) = message_text(&params["item"])
                 {
                     let source = Arc::make_mut(source);
@@ -433,18 +449,15 @@ impl Tracker {
                     }
                 }
             }
-            Some("turn/completed")
-                if self.state.turn_id.as_deref() == params["turn"]["id"].as_str() =>
-            {
-                self.state.turn_id = None
+            Some("turn/completed") if self.turn_id.as_deref() == params["turn"]["id"].as_str() => {
+                self.turn_id = None
             }
             _ => {}
         }
-        Ok(())
     }
 
     fn update_status(&mut self, status: &Value) {
-        self.state.status = match status["type"].as_str() {
+        self.status = match status["type"].as_str() {
             Some("active")
                 if status["activeFlags"].as_array().is_some_and(|flags| {
                     flags
@@ -457,7 +470,7 @@ impl Tracker {
             Some("active") => Some(TitleState::Busy),
             Some("idle") => Some(TitleState::Idle),
             _ => {
-                self.state = State::default();
+                *self = State::default();
                 None
             }
         };
@@ -831,6 +844,66 @@ mod tests {
         open(&mut tracker, "thread/fork", first)?;
         tracker.incoming(&json!({"method":"thread/closed","params":{"threadId":next}}))?;
         assert_eq!(tracker.state.ready()?, first);
+        Ok(())
+    }
+
+    fn resume_child(tracker: &mut Tracker, child: Uuid) -> Result<()> {
+        tracker.outgoing(&mut json!({
+            "method":"thread/resume","id":17,"params":{"threadId":child}
+        }))?;
+        assert!(tracker.state.ready().is_err());
+        Ok(())
+    }
+
+    fn child_response(parent: Uuid, child: Uuid) -> Value {
+        json!({"id":17,"result":{"thread":{
+            "id":child,"parentThreadId":parent,"canAcceptDirectInput":false,
+            "status":{"type":"idle"}
+        }}})
+    }
+
+    #[test]
+    fn resuming_a_subagent_keeps_the_restored_parent_conversation() -> Result<()> {
+        let mut tracker = Tracker::default();
+        let parent = Uuid::new_v4();
+        let child = Uuid::new_v4();
+        open(&mut tracker, "thread/resume", parent)?;
+        tracker.incoming(&json!({
+            "method":"turn/started",
+            "params":{"threadId":parent,"turn":{"id":"active"}}
+        }))?;
+        let before = tracker.state.clone();
+        resume_child(&mut tracker, child)?;
+        tracker.incoming(&child_response(parent, child))?;
+        assert_eq!(tracker.state.thread_id, Some(parent));
+        assert_eq!(tracker.state, before);
+
+        resume_child(&mut tracker, child)?;
+        tracker.incoming(&json!({
+            "method":"turn/completed",
+            "params":{"threadId":parent,"turn":{"id":"active"}}
+        }))?;
+        tracker.incoming(&child_response(parent, child))?;
+        assert_eq!(tracker.state.ready()?, parent);
+        assert!(tracker.state.turn_id.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn resuming_a_subagent_cannot_reopen_a_closed_or_unrelated_parent() -> Result<()> {
+        let mut tracker = Tracker::default();
+        let parent = Uuid::new_v4();
+        let child = Uuid::new_v4();
+        open(&mut tracker, "thread/resume", parent)?;
+        resume_child(&mut tracker, child)?;
+        tracker.incoming(&json!({"method":"thread/closed","params":{"threadId":parent}}))?;
+        tracker.incoming(&child_response(parent, child))?;
+        assert!(tracker.state.thread_id.is_none());
+
+        open(&mut tracker, "thread/resume", Uuid::new_v4())?;
+        resume_child(&mut tracker, child)?;
+        tracker.incoming(&child_response(parent, child))?;
+        assert!(tracker.state.thread_id.is_none());
         Ok(())
     }
 
