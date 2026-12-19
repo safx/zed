@@ -460,7 +460,7 @@ fn claude_arguments(coordinator: &Coordinator) -> Vec<String> {
         "--append-system-prompt".into(),
         HUB_INSTRUCTIONS.into(),
         "--permission-mode".into(),
-        "default".into(),
+        "auto".into(),
         "--settings".into(),
         HUB_SETTINGS.into(),
         "--allowedTools".into(),
@@ -2265,30 +2265,28 @@ mod tests {
     }
 
     #[test]
-    fn hub_mode_launches_claude_with_its_prompt_tools_and_default_permissions() {
-        let mut coordinator = Coordinator::new(Provider::ClaudeHaiku);
-        coordinator.provider = Provider::ClaudeSonnet;
-        coordinator.claude_started = true;
-        let hub = claude_arguments(&coordinator);
-        assert_eq!(hub[0], "--resume");
-        assert!(hub.contains(&"sonnet".to_string()));
-        assert!(hub.contains(&HUB_INSTRUCTIONS.to_string()));
-        assert!(
-            hub.windows(2)
-                .any(|pair| pair == ["--permission-mode", "default"])
-        );
-        assert!(
-            hub.windows(2)
-                .any(|pair| pair == ["--settings", HUB_SETTINGS])
-        );
-        assert!(
-            hub.windows(2)
-                .any(|pair| pair == ["--disallowedTools", HUB_DENIED_TOOLS])
-        );
-        assert!(
-            hub.windows(2)
-                .any(|pair| pair == ["--allowedTools", HUB_TOOLS])
-        );
+    fn coordinator_starts_and_resumes_claude_in_auto_mode_with_restricted_tools() {
+        for provider in Provider::ALL {
+            let mut coordinator = Coordinator::new(provider);
+            for (started, session_flag) in [(false, "--session-id"), (true, "--resume")] {
+                coordinator.claude_started = started;
+                let arguments = claude_arguments(&coordinator);
+                for (flag, value) in [
+                    (session_flag, coordinator.claude_session.as_str()),
+                    ("--model", provider.claude_model()),
+                    ("--append-system-prompt", HUB_INSTRUCTIONS),
+                    ("--permission-mode", "auto"),
+                    ("--settings", HUB_SETTINGS),
+                    ("--disallowedTools", HUB_DENIED_TOOLS),
+                    ("--allowedTools", HUB_TOOLS),
+                ] {
+                    assert!(
+                        arguments.windows(2).any(|pair| pair == [flag, value]),
+                        "unexpected {flag} for {provider:?} with {session_flag}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
