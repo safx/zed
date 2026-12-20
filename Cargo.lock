@@ -395,7 +395,6 @@ dependencies = [
  "http_client",
  "indoc",
  "language_model",
- "libc",
  "log",
  "project",
  "release_channel",
@@ -574,11 +573,7 @@ dependencies = [
 name = "agentium"
 version = "0.1.0"
 dependencies = [
- "acp_thread",
- "agent-client-protocol",
- "agent_servers",
  "agent_settings",
- "agent_ui",
  "anyhow",
  "assets",
  "async-tungstenite",

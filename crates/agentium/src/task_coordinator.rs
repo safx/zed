@@ -17,7 +17,7 @@ use ui::{ContextMenu, ContextMenuEntry, Tooltip, prelude::*};
 use util::ResultExt as _;
 use uuid::Uuid;
 
-use crate::{AgentiumApp, InboxAsker, WriteResult, codex_acp_view::CodexAcpView};
+use crate::{AgentiumApp, InboxAsker, WriteResult};
 
 pub(crate) const TITLE: &str = "Task Coordinator";
 /// The bare `todo list` is listed apart from `todo list *`: the hub runs it
@@ -146,7 +146,7 @@ impl Coordinator {
     }
 }
 
-/// Records the latest turn of `owner` (`claude:<session>` / `codex:<id>`).
+/// Records the latest turn of `owner` (`claude:<session>` / `codex-thread:<id>`).
 /// There is one job per owner across all tasks, so a turn is never
 /// delivered twice, whichever task it is routed to.
 fn observe(
@@ -608,7 +608,6 @@ fn asker_owner(asker: &InboxAsker) -> String {
     match asker {
         InboxAsker::ClaudeSession { session_id } => format!("claude:{session_id}"),
         InboxAsker::Codex { thread_id } => format!("codex-thread:{thread_id}"),
-        InboxAsker::CodexAcp { saved_id } => format!("codex:{saved_id}"),
     }
 }
 
@@ -794,7 +793,7 @@ pub(crate) struct Runtime {
     batch: Option<SentBatch>,
     /// Whether this launch's session has received the hub instructions.
     instructed: bool,
-    /// By asker owner (`claude:<session>` / `codex:<id>`).
+    /// By asker owner (`claude:<session>` / `codex-thread:<id>`).
     answer_streaks: HashMap<String, AnswerStreak>,
     /// The last key the user pressed in the Coordinator tab.
     last_key_at: Option<Instant>,
@@ -942,7 +941,7 @@ impl AgentiumApp {
 
     pub(crate) fn start_coordinator_poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let environment = cx
-            .try_global::<crate::codex_acp_view::LoginEnvironmentReady>()
+            .try_global::<crate::LoginEnvironmentReady>()
             .map(|ready| ready.0.clone());
         for (owner, job) in self.coordinators.read(cx).saved.jobs.iter() {
             if let Some(session) = owner.strip_prefix("claude:") {
@@ -1051,27 +1050,6 @@ impl AgentiumApp {
         item: &dyn workspace::ItemHandle,
         cx: &App,
     ) -> Option<(String, Source)> {
-        if let Some(view) = item.act_as::<CodexAcpView>(cx) {
-            let view = view.read(cx);
-            let (request, response) = view.overview_turn(cx)?;
-            let response = if matches!(
-                view.state(),
-                crate::codex_acp_view::CodexAcpState::Running
-                    | crate::codex_acp_view::CodexAcpState::Permission
-            ) {
-                String::new()
-            } else {
-                response
-            };
-            return Some((
-                format!("codex:{}", view.persistent_id()),
-                Source {
-                    turn: view.overview_turn_id(cx)?,
-                    request,
-                    response,
-                },
-            ));
-        }
         if let Some(tab) = self
             .session_state
             .native_codex
@@ -1798,7 +1776,6 @@ impl AgentiumApp {
             Some(view) => match self.item_state(view.item().as_ref(), cx) {
                 Some("permission") => ("Waiting for permission", Color::Warning),
                 Some("running") => ("Running", Color::Success),
-                Some("error") => ("Error", Color::Error),
                 _ => ("Idle", Color::Muted),
             },
         })

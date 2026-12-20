@@ -33,7 +33,6 @@ impl Saved {
         match self.asker {
             InboxAsker::ClaudeSession { .. } => "Claude",
             InboxAsker::Codex { .. } => "Codex",
-            InboxAsker::CodexAcp { .. } => "Codex (ACP)",
         }
     }
 }
@@ -370,9 +369,6 @@ pub(super) fn resume(
         InboxAsker::Codex { thread_id } => {
             arena.start_codex(None, Some(*thread_id), focus, window, cx)
         }
-        InboxAsker::CodexAcp { .. } => {
-            Task::ready(Err(anyhow::anyhow!("Use the ACP conversation picker")))
-        }
     })
 }
 
@@ -504,7 +500,7 @@ impl History {
             .env
             .clone();
         let login = cx
-            .try_global::<crate::codex_acp_view::LoginEnvironmentReady>()
+            .try_global::<crate::LoginEnvironmentReady>()
             .cloned();
         let load = cx.spawn_in(window, async move |this, cx| {
             let claude = cx.background_spawn(async {

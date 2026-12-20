@@ -417,49 +417,25 @@ pub(crate) fn find_item_location(
     None
 }
 
-/// How to bring back the tab of an assignee that is not open.
-#[derive(Debug, PartialEq)]
-pub(crate) enum RestorePlan {
-    ResumeClaude { arena_path: PathBuf, session_id: String },
-    ResumeCodex { arena_path: PathBuf, thread_id: Uuid },
-    OpenArena { arena_path: PathBuf },
-    Fallback(String),
-}
-
 /// Assignees recorded without a path only know the arena's display name,
 /// which several worktrees can share; guessing would resume the agent in the
 /// wrong directory, so the name must match exactly one open arena.
-pub(crate) fn todo_restore_plan(
+pub(crate) fn todo_restore_path(
     assignee: &Assignee,
     open_arenas: &[(String, PathBuf)],
-) -> RestorePlan {
-    let arena_path = match &assignee.arena_path {
-        Some(path) => path.clone(),
-        None => {
-            let mut matches = open_arenas
-                .iter()
-                .filter(|(name, _)| *name == assignee.arena_name);
-            match (matches.next(), matches.next()) {
-                (Some((_, path)), None) => path.clone(),
-                _ => {
-                    return RestorePlan::Fallback(format!(
-                        "Cannot tell which arena '{}' is; open the tab manually.",
-                        assignee.arena_name
-                    ));
-                }
-            }
-        }
-    };
-    match &assignee.asker {
-        InboxAsker::ClaudeSession { session_id } => RestorePlan::ResumeClaude {
-            arena_path,
-            session_id: session_id.clone(),
-        },
-        InboxAsker::Codex { thread_id } => RestorePlan::ResumeCodex {
-            arena_path,
-            thread_id: *thread_id,
-        },
-        InboxAsker::CodexAcp { .. } => RestorePlan::OpenArena { arena_path },
+) -> Result<PathBuf, String> {
+    if let Some(path) = &assignee.arena_path {
+        return Ok(path.clone());
+    }
+    let mut matches = open_arenas
+        .iter()
+        .filter(|(name, _)| *name == assignee.arena_name);
+    match (matches.next(), matches.next()) {
+        (Some((_, path)), None) => Ok(path.clone()),
+        _ => Err(format!(
+            "Cannot tell which arena '{}' is; open the tab manually.",
+            assignee.arena_name
+        )),
     }
 }
 
@@ -468,16 +444,12 @@ pub(crate) enum PendingRestore {
     Launching { asker: InboxAsker },
     /// Started in this tab; waiting for its session to reconnect.
     Launched { asker: InboxAsker, item_id: EntityId },
-    /// The tab exists again (ACP, restored with its arena); binds at the next sync.
-    Restored { asker: InboxAsker },
 }
 
 impl PendingRestore {
     pub(crate) fn asker(&self) -> &InboxAsker {
         match self {
-            Self::Launching { asker } | Self::Launched { asker, .. } | Self::Restored { asker } => {
-                asker
-            }
+            Self::Launching { asker } | Self::Launched { asker, .. } => asker,
         }
     }
 }
@@ -501,20 +473,6 @@ pub(crate) fn record_restore_launch(
             pending.remove(&todo_id);
             Some(format!("Could not restore the tab: {error:#}"))
         }
-    }
-}
-
-/// Decides an ACP restoration right after its arena was ensured: ACP tabs
-/// come back synchronously with their arena, so a missing one will not appear.
-pub(crate) fn acp_restore_outcome(
-    arena_found: bool,
-    asker_tab_found: bool,
-    asker: InboxAsker,
-) -> Result<PendingRestore, String> {
-    match (arena_found, asker_tab_found) {
-        (false, _) => Err("Could not open the arena of this tab.".to_string()),
-        (true, false) => Err("This Codex ACP tab is no longer saved in its arena.".to_string()),
-        (true, true) => Ok(PendingRestore::Restored { asker }),
     }
 }
 
@@ -2756,10 +2714,10 @@ mod tests {
     // scope and make `#[test]` expand recursively.
     use super::{
         Assignee, InboxTodoKind, InboxTodoView, InboxTodoViewEvent, InboxTodos, PendingRestore,
-        RestoreObservation, RestoreOutcome, RestorePlan, SendAnswers, TodoChoice, TodoCreator,
-        TodoDraft, TodoItem, TodoOutcome, TodoScope, TodoState, acp_restore_outcome,
+        RestoreObservation, RestoreOutcome, SendAnswers, TodoChoice, TodoCreator,
+        TodoDraft, TodoItem, TodoOutcome, TodoScope, TodoState,
         advance_pending_restores, find_item_location, parse_todo_file, prune_done,
-        record_restore_launch, send_button_label, todo_request_message, todo_restore_plan,
+        record_restore_launch, send_button_label, todo_request_message, todo_restore_path,
         check_sort, todo_display_key, ItemStatus, item_status, STALE_AFTER, TextStyles,
         OpenAsk, PendingQuestion, open_asks,
     };
@@ -4375,29 +4333,12 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(
-            todo_restore_plan(&assignee("c8832ec2", Some("/src/zed")), &[]),
-            RestorePlan::ResumeClaude {
-                arena_path: PathBuf::from("/src/zed"),
-                session_id: "c8832ec2".to_string()
-            }
+            todo_restore_path(&assignee("c8832ec2", Some("/src/zed")), &[]),
+            Ok(PathBuf::from("/src/zed"))
         );
-        assert_eq!(
-            todo_restore_plan(
-                &Assignee {
-                    asker: InboxAsker::CodexAcp { saved_id: Uuid::nil() },
-                    arena_path: Some(PathBuf::from("/src/zed")),
-                    arena_name: "zed".to_string(),
-                },
-                &[]
-            ),
-            RestorePlan::OpenArena {
-                arena_path: PathBuf::from("/src/zed")
-            }
-        );
-
         let thread_id = Uuid::new_v4();
         assert_eq!(
-            todo_restore_plan(
+            todo_restore_path(
                 &Assignee {
                     asker: InboxAsker::Codex { thread_id },
                     arena_path: Some(PathBuf::from("/src/zed")),
@@ -4405,29 +4346,18 @@ mod tests {
                 },
                 &[]
             ),
-            RestorePlan::ResumeCodex {
-                arena_path: PathBuf::from("/src/zed"),
-                thread_id,
-            }
+            Ok(PathBuf::from("/src/zed"))
         );
 
         // Recorded before arena_path: the name must be unique.
         let legacy = assignee("c8832ec2", None);
         assert_eq!(
-            todo_restore_plan(&legacy, &open(&[("zed", "/src/zed"), ("scala", "/src/scala")])),
-            RestorePlan::ResumeClaude {
-                arena_path: PathBuf::from("/src/zed"),
-                session_id: "c8832ec2".to_string()
-            }
+            todo_restore_path(&legacy, &open(&[("zed", "/src/zed"), ("scala", "/src/scala")])),
+            Ok(PathBuf::from("/src/zed"))
         );
-        assert!(matches!(
-            todo_restore_plan(&legacy, &open(&[("zed", "/src/zed"), ("zed", "/work/zed")])),
-            RestorePlan::Fallback(_)
-        ));
-        assert!(matches!(
-            todo_restore_plan(&legacy, &open(&[("scala", "/src/scala")])),
-            RestorePlan::Fallback(_)
-        ));
+        let ambiguous = open(&[("zed", "/src/zed"), ("zed", "/work/zed")]);
+        assert!(todo_restore_path(&legacy, &ambiguous).is_err());
+        assert!(todo_restore_path(&legacy, &open(&[("scala", "/src/scala")])).is_err());
     }
 
     #[test]
@@ -4465,7 +4395,7 @@ mod tests {
         assert!(pending.is_empty());
 
         pending.insert(1, PendingRestore::Launched { asker: asker.clone(), item_id: tab });
-        pending.insert(2, PendingRestore::Restored { asker: asker.clone() });
+        pending.insert(2, PendingRestore::Launching { asker: asker.clone() });
         pending.insert(3, PendingRestore::Launching { asker: asker.clone() });
         let outcomes = advance_pending_restores(&mut pending, |todo_id, _| RestoreObservation {
             item_exists: todo_id != 3,
@@ -4473,17 +4403,6 @@ mod tests {
             launched_tab_open: true,
         });
         assert_eq!(outcomes, vec![(1, RestoreOutcome::Open)]);
-        assert_eq!(pending, HashMap::from([(2, PendingRestore::Restored { asker })]));
-    }
-
-    #[test]
-    fn an_acp_owner_comes_back_only_if_its_arena_still_saves_it() {
-        let asker = InboxAsker::CodexAcp { saved_id: Uuid::nil() };
-        assert_eq!(
-            acp_restore_outcome(true, true, asker.clone()),
-            Ok(PendingRestore::Restored { asker: asker.clone() })
-        );
-        assert!(acp_restore_outcome(true, false, asker.clone()).is_err());
-        assert!(acp_restore_outcome(false, false, asker).is_err());
+        assert_eq!(pending, HashMap::from([(2, PendingRestore::Launching { asker })]));
     }
 }

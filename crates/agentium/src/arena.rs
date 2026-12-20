@@ -29,11 +29,8 @@ use workspace::{
 };
 
 use crate::{
-    NewBranchDiff, NewClaudeCode, NewCodex, NewCodexAcp, NewDiffView, NewFileBrowser, NewGitGraph,
+    NewBranchDiff, NewClaudeCode, NewCodex, NewDiffView, NewFileBrowser, NewGitGraph,
     NewGitStatus, NewProjectSearch, OpenNewItemMenu, OpenSplitMenu, PaneContentType, ResumeAgentSession,
-    ResumeCodexConversation,
-    codex_acp_persistence::{SavedCodexTab, validate_title},
-    codex_acp_view::CodexAcpView,
     file_browser_view::FileBrowserView,
     git_status_view::GitStatusView,
     questionnaire_view::{OpenAsText, QuestionnaireView},
@@ -41,7 +38,6 @@ use crate::{
 };
 
 pub(crate) enum ArenaEvent {
-    CodexTabsChanged,
     CodexLimits(crate::codex_native::Limits),
     CodexSessionChanged,
     CodexStopped {
@@ -91,7 +87,15 @@ pub(crate) struct Arena {
     pub(crate) project: Entity<Project>,
     pub(crate) session_state: crate::SharedSessionState,
     terminal_title_watches: HashMap<EntityId, TitleWatch>,
-    codex_tab_subscriptions: HashMap<EntityId, Subscription>,
+}
+
+fn validate_title(title: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(!title.trim().is_empty(), "Tab title must not be empty");
+    anyhow::ensure!(
+        !title.chars().any(char::is_control),
+        "Tab title must not contain control characters"
+    );
+    Ok(())
 }
 
 fn agent_tab_title(
@@ -117,26 +121,6 @@ fn agent_tab_title(
 }
 
 impl Arena {
-    pub(crate) fn validate_tab_title(
-        &self,
-        item_id: EntityId,
-        title: &str,
-        cx: &App,
-    ) -> anyhow::Result<()> {
-        validate_title(title)?;
-        for pane in self.center.panes() {
-            for item in pane.read(cx).items() {
-                if item.item_id() != item_id {
-                    anyhow::ensure!(
-                        item.tab_content_text(0, cx).as_ref() != title,
-                        "A tab titled {title:?} already exists"
-                    );
-                }
-            }
-        }
-        Ok(())
-    }
-
     #[cfg(test)]
     pub(crate) fn test_empty(
         name: String,
@@ -165,113 +149,7 @@ impl Arena {
             project,
             session_state,
             terminal_title_watches: HashMap::new(),
-            codex_tab_subscriptions: HashMap::new(),
         }
-    }
-
-    pub(crate) fn resume_codex_tab(
-        &mut self,
-        session_id: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> anyhow::Result<()> {
-        let titles = self
-            .center
-            .panes()
-            .iter()
-            .flat_map(|pane| {
-                pane.read(cx)
-                    .items()
-                    .map(|item| item.tab_content_text(0, cx).to_string())
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        let saved = SavedCodexTab {
-            id: uuid::Uuid::new_v4(),
-            title: agent_tab_title(None, &titles, "Codex ACP")?,
-            session_id,
-        };
-        self.add_codex_acp(None, Some(saved), window, cx)
-    }
-
-    pub(crate) fn add_codex_acp(
-        &mut self,
-        title: Option<String>,
-        saved: Option<SavedCodexTab>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> anyhow::Result<()> {
-        let titles: HashSet<String> = self
-            .center
-            .panes()
-            .iter()
-            .flat_map(|pane| {
-                pane.read(cx)
-                    .items()
-                    .map(|item| item.tab_content_text(0, cx).to_string())
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        let title = if let Some(saved) = &saved {
-            saved.title.clone()
-        } else {
-            agent_tab_title(title, &titles, "Codex ACP")?
-        };
-        self.activate_context(cx);
-        let arena = cx.weak_entity();
-        let view = cx.new(|cx| {
-            let mut view = crate::codex_acp_view::CodexAcpView::new(
-                self.project.clone(),
-                self.workspace.clone(),
-                self.working_directory.clone(),
-                title,
-                saved,
-                window,
-                cx,
-            );
-            view.set_arena(arena);
-            view
-        });
-        self.active_pane.update(cx, |pane, cx| {
-            pane.add_item(Box::new(view), true, true, None, window, cx);
-        });
-        Ok(())
-    }
-
-    pub(crate) fn codex_tabs(&self, cx: &App) -> Vec<SavedCodexTab> {
-        self.center
-            .panes()
-            .iter()
-            .flat_map(|pane| {
-                pane.read(cx)
-                    .items_of_type::<CodexAcpView>()
-                    .filter_map(|view| view.read(cx).saved_tab())
-                    .collect::<Vec<_>>()
-            })
-            .collect()
-    }
-
-    fn observe_codex_tabs(&mut self, cx: &mut Context<Self>) {
-        let views: Vec<_> = self
-            .center
-            .panes()
-            .iter()
-            .flat_map(|pane| {
-                pane.read(cx)
-                    .items_of_type::<CodexAcpView>()
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        self.codex_tab_subscriptions
-            .retain(|id, _| views.iter().any(|view| view.entity_id() == *id));
-        for view in views {
-            self.codex_tab_subscriptions
-                .entry(view.entity_id())
-                .or_insert_with(|| {
-                    cx.observe(&view, |_, _, cx| cx.emit(ArenaEvent::CodexTabsChanged))
-                });
-        }
-        cx.emit(ArenaEvent::CodexTabsChanged);
     }
 
     pub(crate) fn new(
@@ -340,7 +218,6 @@ impl Arena {
             project,
             session_state,
             terminal_title_watches: HashMap::new(),
-            codex_tab_subscriptions: HashMap::new(),
         }
     }
 
@@ -454,7 +331,7 @@ impl Arena {
         let terminal_env = TerminalSettings::get(location, cx).env.clone();
         let profile = crate::codex_native::permission_profile(cx);
         let login = cx
-            .try_global::<crate::codex_acp_view::LoginEnvironmentReady>()
+            .try_global::<crate::LoginEnvironmentReady>()
             .cloned();
         let project = self.project.clone();
         let workspace = self.workspace.clone();
@@ -891,13 +768,6 @@ impl Arena {
                     )
                 }));
             }
-            PaneContentType::CodexAcp => {
-                anyhow::ensure!(
-                    command.is_empty(),
-                    "ACP tabs do not accept a terminal command"
-                );
-                self.add_codex_acp(title, None, window, cx)?;
-            }
             PaneContentType::Terminal => {
                 let terminal_task = if command.is_empty() {
                     self.project.update(cx, |project, cx| {
@@ -974,9 +844,6 @@ impl Arena {
     ) {
         match content_type {
             PaneContentType::Codex { .. } => log::error!("Use tab new to start Codex"),
-            PaneContentType::CodexAcp => {
-                log::error!("Codex ACP tabs do not support pane split");
-            }
             PaneContentType::Terminal => {
                 self.split_with_terminal(direction, keep_focus, command, window, cx);
             }
@@ -1397,12 +1264,6 @@ impl Arena {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if matches!(
-            event,
-            pane::Event::AddItem { .. } | pane::Event::RemovedItem { .. }
-        ) {
-            cx.defer_in(window, |this, _, cx| this.observe_codex_tabs(cx));
-        }
         match event {
             pane::Event::Remove { focus_on_pane } => {
                 let pane_count = self.center.panes().len();
@@ -1800,9 +1661,6 @@ impl Render for Arena {
                     .on_action(cx.listener(|this, _: &NewCodex, window, cx| {
                         this.add_codex(None, None, true, window, cx);
                     }))
-                    .on_action(cx.listener(|this, _: &NewCodexAcp, window, cx| {
-                        this.add_codex_acp(None, None, window, cx).log_err();
-                    }))
                     .on_action(cx.listener(|this, _: &ResumeAgentSession, window, cx| {
                         this.workspace
                             .update(cx, |workspace, cx| {
@@ -1813,21 +1671,6 @@ impl Render for Arena {
                                 );
                             })
                             .log_err();
-                    }))
-                    .on_action(cx.listener(|this, _: &ResumeCodexConversation, window, cx| {
-                        let Some(directory) = this.working_directory.clone() else {
-                            return;
-                        };
-                        let arena = cx.entity().downgrade();
-                        let project = this.project.clone();
-                        let workspace = this.workspace.clone();
-                        workspace.update(cx, |workspace, cx| {
-                            workspace.toggle_modal(window, cx, |window, cx| {
-                                crate::codex_acp_resume::CodexResume::new(
-                                    arena, directory, project, window, cx,
-                                )
-                            });
-                        }).log_err();
                     }))
                     .on_action(cx.listener(|this, _: &NewTerminal, window, cx| {
                         this.add_terminal(window, cx);
@@ -2011,23 +1854,6 @@ struct AgentiumPaneDecorator<'a> {
 
 impl PaneLeaderDecorator for AgentiumPaneDecorator<'_> {
     fn decorate(&self, pane: &Entity<Pane>, cx: &App) -> LeaderDecoration {
-        if let Some(view) = pane
-            .read(cx)
-            .active_item()
-            .and_then(|item| item.downcast::<crate::codex_acp_view::CodexAcpView>())
-        {
-            use crate::codex_acp_view::CodexAcpState;
-            let border = match view.read(cx).state() {
-                CodexAcpState::Permission => Some(cx.theme().status().warning),
-                CodexAcpState::Completed => Some(cx.theme().colors().border_focused),
-                CodexAcpState::Error => Some(cx.theme().status().error),
-                _ => None,
-            };
-            return LeaderDecoration {
-                border,
-                status_box: None,
-            };
-        }
         let active_pid = pane
             .read(cx)
             .active_item()
@@ -2250,8 +2076,6 @@ pub(crate) fn new_agentium_pane(
         let project_search_bar = cx.new(|_| ProjectSearchBar::new());
         toolbar.update(cx, |toolbar, cx| {
             toolbar.add_item(project_search_bar, window, cx);
-            let agent_diff_toolbar = cx.new(agent_ui::AgentDiffToolbar::new);
-            toolbar.add_item(agent_diff_toolbar, window, cx);
         });
 
         pane
@@ -2282,9 +2106,7 @@ pub(crate) fn new_agentium_pane(
                                             .context(focus_handle.clone())
                                             .action("Claude Code", NewClaudeCode.boxed_clone())
                                             .action("Codex", NewCodex.boxed_clone())
-                                            .action("Codex (ACP)", NewCodexAcp.boxed_clone())
                                             .action("Resume Agent Session…", ResumeAgentSession.boxed_clone())
-                                            .action("Resume Codex (ACP)…", ResumeCodexConversation.boxed_clone())
                                             .action("Terminal", NewTerminal::default().boxed_clone())
                                             .action("Git Status", NewGitStatus.boxed_clone())
                                             .action("Git Graph", NewGitGraph.boxed_clone())
@@ -2349,9 +2171,6 @@ pub(crate) fn new_agentium_pane(
         let acknowledged_pids = session_state.acknowledged_task_pids.clone();
         let terminal_pid_cache = session_state.terminal_pid_cache.clone();
         pane.set_render_item_indicator(move |item, cx| {
-            if let Some(view) = item.downcast::<crate::codex_acp_view::CodexAcpView>() {
-                return view.read(cx).state().indicator();
-            }
             if let Some(tv) = item.downcast::<TerminalView>() {
                 let cached = terminal_pid_cache.borrow().get(&tv.entity_id()).copied();
                 if let Some(info) = cached {
@@ -2417,14 +2236,14 @@ mod tests {
     #[test]
     fn codex_names_are_unique_and_validated() -> anyhow::Result<()> {
         let titles =
-            std::collections::HashSet::from_iter(["Codex ACP".to_owned(), "Codex ACP 2".to_owned()]);
-        assert_eq!(super::agent_tab_title(None, &titles, "Codex ACP")?, "Codex ACP 3");
+            std::collections::HashSet::from_iter(["Codex".to_owned(), "Codex 2".to_owned()]);
+        assert_eq!(super::agent_tab_title(None, &titles, "Codex")?, "Codex 3");
         assert_eq!(
-            super::agent_tab_title(Some("Reviewer".into()), &titles, "Codex ACP")?,
+            super::agent_tab_title(Some("Reviewer".into()), &titles, "Codex")?,
             "Reviewer"
         );
-        for title in ["Codex ACP", "", " ", "bad\nname"] {
-            assert!(super::agent_tab_title(Some(title.into()), &titles, "Codex ACP").is_err());
+        for title in ["Codex", "", " ", "bad\nname"] {
+            assert!(super::agent_tab_title(Some(title.into()), &titles, "Codex").is_err());
         }
         Ok(())
     }

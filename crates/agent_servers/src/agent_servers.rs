@@ -24,7 +24,7 @@ pub use acp::test_support::{
 };
 pub use acp::{
     AcpConnection, AcpDebugMessage, AcpDebugMessageContent, AcpDebugMessageDirection,
-    AcpLaunchOptions, AcpV2Connection, DecodedTerminalNotification, DecodedTerminalUpdate,
+    AcpV2Connection, DecodedTerminalNotification, DecodedTerminalUpdate,
     GEMINI_TERMINAL_AUTH_METHOD_ID, v2_terminal_client_builder,
 };
 

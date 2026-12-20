@@ -17,11 +17,7 @@ name = "agentium"
 path = "src/main.rs"
 
 [dependencies]
-acp_thread.workspace = true
-agent-client-protocol.workspace = true
-agent_servers.workspace = true
 agent_settings.workspace = true
-agent_ui.workspace = true
 anyhow.workspace = true
 async-tungstenite.workspace = true
 backlog-api-core.workspace = true
@@ -91,9 +87,6 @@ zed_actions.workspace = true
 zlog.workspace = true
 
 [dev-dependencies]
-acp_thread = { workspace = true, features = ["test-support"] }
-agent_servers = { workspace = true, features = ["test-support"] }
-agent_ui = { workspace = true, features = ["test-support"] }
 editor = { workspace = true, features = ["test-support"] }
 fs = { workspace = true, features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }

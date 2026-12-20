@@ -77,7 +77,7 @@ The `Answer:` line carries the chosen option label, or the user's own text when 
 
 With `--assume`, link the Question if you have a plan and keep the step’s actual status. Continue on the recommended option and mention the assumption in your final report. A message arrives only if the user picks another option (revise the work built on the assumption) or attaches a note to the assumed one (apply it). No message means the assumption stands.
 
-If the command fails (e.g. `caller is not running inside an Agentium terminal or ACP tab`), ask the same question in the conversation instead.
+If the command fails (e.g. `caller is not running inside an Agentium terminal or Codex tab`), ask the same question in the conversation instead.
 
 # Agentium To do
 
@@ -88,7 +88,7 @@ Use To do for work that needs the user’s involvement. Each item belongs to the
 - Use `todo ask` when the user needs to make a decision, including a new choice that comes up during an approved task. Use a You do item for an action only the user can perform. Its Done button cannot convey a choice.
 
 ```bash
-agentium todo add --user-task "Check the Failed lane on screen :: stop a Codex ACP tab with an error; the lane is red"
+agentium todo add --user-task "Check the Failed lane on screen :: confirm the failed CI check appears in red"
 agentium todo add --proposal "Add GPUI tests :: rebinding after restart, record aging, badge colors"
 agentium todo add --proposal "Rewrite the billing job :: not my area" --unassigned
 agentium todo list
@@ -99,7 +99,7 @@ agentium todo done 12 --note "pushed as 3f2a1c"
 - A proposal you `add` is assigned to you and already requested: you are expected to finish it and run `todo done <id>`. Add `--unassigned` when it is not yours to do (another repository or another agent's area), so the user can assign it from Task Overview or another agent can `todo take <id>`. A You do item you add shows you as Asked by; only the user closes or edits it, and `todo done` / `todo update` refuse it.
 - Aim for at most 5 new items per turn. A task holds at most 30 open items. Leave out FYIs and known limitations; those go in your final report.
 - After adding, update your plan if you have one before handing back to the user. Link related ids together, make the requested action visible, and mark a step blocked only when it cannot proceed. Write only the count in chat (e.g. "4 items added to Task Overview To do"), not the items.
-- If `todo add` fails (e.g. `caller is not running inside an Agentium terminal or ACP tab`), list the actual user tasks and proposals in chat and say they were not saved to Task Overview. Do not turn them into `todo ask` questions.
+- If `todo add` fails (e.g. `caller is not running inside an Agentium terminal or Codex tab`), list the actual user tasks and proposals in chat and say they were not saved to Task Overview. Do not turn them into `todo ask` questions.
 - Include things the user said they will do later (e.g. "I'll check the CI failure later") as user tasks, so they are not lost.
 - `agentium todo list` prints the task's open items with ids, states and assignees (`--all` includes done ones), and this arena's pending questions. Run it after a compaction, or when a message refers to an item id. `stale` marks a proposal nobody touched for 3 days: close yours with `todo done` if it is finished; do not `todo update` an item only to keep it fresh.
 - The user sends Go from Task Overview in one message starting with `[from: Task Overview]` and `To do`, one block per item, separated by blank lines: a `Go: #ID TITLE` line, then indented `:: DETAIL` and `Note: CONDITION` lines when present. A note belongs only to the item it is under; it is the user's condition and overrides the detail. A `Still open:` line under an item is a You do item or a `todo ask` question from the agent that proposed it, not yet answered or closed. The Go and its note do not answer it: if the work depends on it, ask with `todo ask` before starting rather than inferring the answer. Do the work, then `agentium todo done <id> --note "..."` for each item; items stay listed until you close them. Skip and Done answers never reach you: the user closes those items directly.

@@ -5,28 +5,21 @@ use futures::{
     AsyncBufReadExt as _, AsyncWriteExt as _, FutureExt as _, Sink, StreamExt as _,
     future::BoxFuture, io::BufReader, stream::BoxStream,
 };
-use gpui::{AsyncApp, Entity, Subscription};
+use gpui::{AsyncApp, Entity};
 use project::{
     Project,
     agent_server_store::{AgentInstallationLease, AgentServerCommand},
 };
 use remote::command::RemoteCommand;
-use std::{
-    cell::Cell,
-    io,
-    ops::{Deref, DerefMut},
-    pin::Pin,
-    process::Stdio,
-    rc::Rc,
-};
+use std::{io, pin::Pin, process::Stdio};
 use task::{Shell, ShellBuilder};
 use util::{ResultExt as _, process::Child};
 
-pub(super) struct OwnedChild(pub AcpProcess);
+pub(super) struct OwnedChild(pub Child);
 
 impl Drop for OwnedChild {
     fn drop(&mut self) {
-        self.0.terminate().log_err();
+        self.0.kill().log_err();
     }
 }
 
@@ -48,7 +41,7 @@ impl OwnedChild {
 }
 
 pub(super) struct StdioProcess {
-    pub child: AcpProcess,
+    pub child: Child,
     pub incoming: BoxStream<'static, io::Result<String>>,
     pub outgoing: Pin<Box<dyn Sink<String, Error = io::Error> + Send>>,
     // The connection owns when this starts and when it is cancelled.
@@ -59,122 +52,6 @@ pub(super) struct StdioProcess {
 pub(super) fn spawn_stdio(
     project: &Entity<Project>,
     command: AgentServerCommand,
-    cx: &AsyncApp,
-) -> Result<StdioProcess> {
-    spawn_stdio_with_options(project, command, &super::AcpLaunchOptions::default(), cx)
-}
-
-pub(super) struct AcpProcess {
-    child: Child,
-    exited: Option<Rc<Cell<bool>>>,
-    _quit_subscription: Option<Subscription>,
-}
-
-impl AcpProcess {
-    pub fn live_process_id(&self) -> Option<u32> {
-        self.exited
-            .as_ref()
-            .filter(|exited| !exited.get())
-            .map(|_| self.child.id())
-    }
-
-    fn new(child: Child, guarded: bool, cx: &AsyncApp) -> Self {
-        let exited = guarded.then(|| Rc::new(Cell::new(false)));
-        let mut process = Self {
-            child,
-            exited,
-            _quit_subscription: None,
-        };
-        #[cfg(unix)]
-        if let Some(exited) = process.exited.clone() {
-            let pid = process.child.id();
-            process._quit_subscription = Some(cx.update(|cx| {
-                cx.on_app_quit(move |_| {
-                    if !exited.get() {
-                        match kill_process_group(pid) {
-                            Ok(()) => exited.set(true),
-                            Err(error) => {
-                                log::error!("Failed to terminate ACP process group {pid}: {error}")
-                            }
-                        }
-                    }
-                    futures::future::ready(())
-                })
-            }));
-        }
-        process
-    }
-
-    pub fn exit_flag(&self) -> Option<Rc<Cell<bool>>> {
-        self.exited.clone()
-    }
-
-    pub fn terminate(&mut self) -> Result<()> {
-        if self.exited.as_ref().is_some_and(|exited| exited.get()) {
-            return Ok(());
-        }
-        #[cfg(unix)]
-        if self.exited.is_some() {
-            kill_process_group(self.child.id())?;
-        } else {
-            self.child.kill()?;
-        }
-        #[cfg(not(unix))]
-        self.child.kill()?;
-        if let Some(exited) = &self.exited {
-            exited.set(true);
-        }
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-impl From<Child> for AcpProcess {
-    fn from(child: Child) -> Self {
-        Self {
-            child,
-            exited: None,
-            _quit_subscription: None,
-        }
-    }
-}
-
-impl Deref for AcpProcess {
-    type Target = Child;
-    fn deref(&self) -> &Child {
-        &self.child
-    }
-}
-
-impl DerefMut for AcpProcess {
-    fn deref_mut(&mut self) -> &mut Child {
-        &mut self.child
-    }
-}
-
-impl Drop for AcpProcess {
-    fn drop(&mut self) {
-        if self.exited.is_some() {
-            self.terminate().log_err();
-        }
-    }
-}
-
-#[cfg(unix)]
-fn kill_process_group(pid: u32) -> Result<()> {
-    if unsafe { libc::killpg(pid as i32, libc::SIGKILL) } == -1 {
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() != Some(libc::ESRCH) {
-            return Err(error.into());
-        }
-    }
-    Ok(())
-}
-
-pub(super) fn spawn_stdio_with_options(
-    project: &Entity<Project>,
-    command: AgentServerCommand,
-    options: &super::AcpLaunchOptions,
     cx: &AsyncApp,
 ) -> Result<StdioProcess> {
     let root_dir = project.read_with(cx, |project, cx| {
@@ -214,15 +91,14 @@ pub(super) fn spawn_stdio_with_options(
     child.envs(environment);
     if let Some(cwd) = project.read_with(cx, |project, _cx| {
         if project.is_local() {
-            options.working_directory.as_ref().or(root_dir.as_ref())
+            root_dir.as_ref()
         } else {
             None
         }
     }) {
         child.current_dir(cwd);
     }
-    let child = Child::spawn(child, Stdio::piped(), Stdio::piped(), Stdio::piped())?;
-    let mut child = AcpProcess::new(child, options.terminate_on_drop_and_quit, cx);
+    let mut child = Child::spawn(child, Stdio::piped(), Stdio::piped(), Stdio::piped())?;
 
     let stdout = child.stdout.take().context("Failed to take stdout")?;
     let stdin = child.stdin.take().context("Failed to take stdin")?;
@@ -297,176 +173,6 @@ mod tests {
     use futures::SinkExt as _;
     use gpui::TestAppContext;
 
-    async fn guarded_process(cx: &mut TestAppContext) -> (StdioProcess, tempfile::TempDir) {
-        cx.update(|cx| {
-            let settings = settings::SettingsStore::test(cx);
-            cx.set_global(settings);
-        });
-        cx.executor().allow_parking();
-        let directory = tempfile::tempdir().expect("temporary directory");
-        let project = Project::example([directory.path()], &mut cx.to_async()).await;
-        let options = crate::AcpLaunchOptions {
-            working_directory: Some(directory.path().to_owned()),
-            terminate_on_drop_and_quit: true,
-            ..Default::default()
-        };
-        let command = AgentServerCommand {
-            path: "/bin/sh".into(),
-            args: vec![
-                "-c".into(),
-                "/bin/sleep 30 & printf 'ready\\n'; IFS= read -r line; wait".into(),
-            ],
-            env: None,
-        };
-        let process = spawn_stdio_with_options(&project, command, &options, &mut cx.to_async())
-            .expect("spawn guarded process");
-        (process, directory)
-    }
-
-    #[gpui::test]
-    async fn guarded_drop_terminates_the_process_group(cx: &mut TestAppContext) {
-        let (mut process, _directory) = guarded_process(cx).await;
-        assert_eq!(
-            process
-                .incoming
-                .next()
-                .await
-                .expect("ready line")
-                .expect("read stdout"),
-            "ready"
-        );
-        assert!(
-            process
-                .child
-                .try_status()
-                .expect("check running parent")
-                .is_none()
-        );
-        let status = process.child.status();
-        let mut incoming = process.incoming;
-        drop(process.child);
-        assert!(!status.await.expect("wait for killed parent").success());
-        assert!(
-            incoming.next().await.is_none(),
-            "grandchild must close inherited stdout"
-        );
-    }
-
-    #[gpui::test]
-    async fn guarded_quit_terminates_even_with_a_live_owner(cx: &mut TestAppContext) {
-        let (mut process, _directory) = guarded_process(cx).await;
-        assert_eq!(process.child.live_process_id(), Some(process.child.id()));
-        assert_eq!(
-            process
-                .incoming
-                .next()
-                .await
-                .expect("ready line")
-                .expect("read stdout"),
-            "ready"
-        );
-        assert!(
-            process
-                .child
-                .try_status()
-                .expect("check running parent")
-                .is_none()
-        );
-        let status = process.child.status();
-        cx.update(|cx| cx.shutdown());
-        assert!(!status.await.expect("wait for quit termination").success());
-        assert!(process.child.exit_flag().expect("guarded flag").get());
-        assert_eq!(process.child.live_process_id(), None);
-        assert!(process.incoming.next().await.is_none());
-    }
-
-    #[gpui::test]
-    async fn launch_options_override_the_project_directory(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            let settings = settings::SettingsStore::test(cx);
-            cx.set_global(settings);
-        });
-        cx.executor().allow_parking();
-        let first = tempfile::tempdir().expect("first Arena");
-        let second = tempfile::tempdir().expect("second Arena");
-        let project = Project::example([first.path()], &mut cx.to_async()).await;
-        for directory in [first.path(), second.path()] {
-            let options = crate::AcpLaunchOptions {
-                working_directory: Some(directory.to_owned()),
-                terminate_on_drop_and_quit: true,
-                ..Default::default()
-            };
-            let command = AgentServerCommand {
-                path: "/bin/sh".into(),
-                args: vec![
-                    "-c".into(),
-                    "pwd -P; printf '%s\\n' \"$ACP_ARENA_TEST\"".into(),
-                ],
-                env: Some(HashMap::from_iter([(
-                    "ACP_ARENA_TEST".into(),
-                    directory.display().to_string(),
-                )])),
-            };
-            let StdioProcess {
-                mut child,
-                mut incoming,
-                ..
-            } = spawn_stdio_with_options(&project, command, &options, &mut cx.to_async())
-                .expect("spawn in Arena");
-            assert_eq!(
-                incoming.next().await.expect("cwd line").expect("read cwd"),
-                directory
-                    .canonicalize()
-                    .expect("canonical directory")
-                    .display()
-                    .to_string()
-            );
-            assert_eq!(
-                incoming.next().await.expect("env line").expect("read env"),
-                directory.display().to_string()
-            );
-            assert!(child.status().await.expect("successful process").success());
-            child.exit_flag().expect("guarded flag").set(true);
-        }
-    }
-
-    #[gpui::test]
-    async fn missing_bare_command_reports_exit_127(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            let settings = settings::SettingsStore::test(cx);
-            cx.set_global(settings);
-        });
-        cx.executor().allow_parking();
-        let directory = tempfile::tempdir().expect("Arena directory");
-        let project = Project::example([directory.path()], &mut cx.to_async()).await;
-        let command = AgentServerCommand {
-            path: "agentium-nonexistent-codex-acp-test".into(),
-            args: Vec::new(),
-            env: None,
-        };
-        let options = crate::AcpLaunchOptions {
-            working_directory: Some(directory.path().to_owned()),
-            terminate_on_drop_and_quit: true,
-            ..Default::default()
-        };
-        let mut process = spawn_stdio_with_options(&project, command, &options, &mut cx.to_async())
-            .expect("shell spawn succeeds even when adapter is missing");
-        let status = process
-            .child
-            .status()
-            .await
-            .expect("wait for missing command");
-        process.child.exit_flag().expect("guarded flag").set(true);
-        assert_eq!(status.code(), Some(127));
-        process.stderr.await.expect("read missing-command stderr");
-        let (messages, _receiver) = process.debug_log.subscribe();
-        assert!(
-            messages
-                .iter()
-                .any(|message| message.direction == AcpDebugMessageDirection::Stderr)
-        );
-    }
-
     #[gpui::test]
     async fn installation_lease_is_released_when_the_agent_exits(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
@@ -482,8 +188,7 @@ mod tests {
         command.args(["-c", "read -r line"]);
         let mut child = OwnedChild(
             Child::spawn(command, Stdio::piped(), Stdio::piped(), Stdio::piped())
-                .expect("spawn agent")
-                .into(),
+                .expect("spawn agent"),
         );
         let stdin = child.0.stdin.take().expect("take stdin");
         let exit_status = child.exit_status(Some(installation_lease));
@@ -538,7 +243,7 @@ mod tests {
                 mut outgoing,
                 stderr,
                 debug_log,
-            } = spawn_stdio(&project, command.clone(), &mut cx.to_async())
+            } = spawn_stdio(&project, command.clone(), &cx.to_async())
                 .expect("spawn fresh transport");
             let stderr_task = cx.background_executor.spawn(stderr);
             let params = serde_json::json!({ "attempt": attempt });

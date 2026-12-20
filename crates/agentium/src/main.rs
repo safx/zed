@@ -306,7 +306,7 @@ enum TabAction {
         #[arg(last = true)]
         command: Vec<String>,
     },
-    /// Send text to one terminal, Codex or ACP tab identified by its exact title
+    /// Send text to one terminal or Codex tab identified by its exact title
     #[command(alias = "sendMessage")]
     SendMessage {
         /// Tab title to match exactly (errors on zero or multiple matches)
@@ -342,7 +342,7 @@ enum TabAction {
         #[arg(long, short = 'n', default_value_t = 200)]
         lines: usize,
     },
-    /// Print the title of the terminal or ACP tab this command runs in
+    /// Print the title of the terminal or Codex tab this command runs in
     #[command(name = "self")]
     SelfTab {
         #[arg(long)]
@@ -460,7 +460,6 @@ enum TodoAction {
 #[derive(clap::ValueEnum, Clone)]
 enum PaneContentType {
     Codex,
-    CodexAcp,
     Terminal,
     Diff,
     BranchDiff,
@@ -1277,7 +1276,6 @@ fn run_tab_action(action: TabAction) -> anyhow::Result<()> {
             );
             let content_type_str = match r#type {
                 PaneContentType::Codex => "codex",
-                PaneContentType::CodexAcp => "codex-acp",
                 PaneContentType::Terminal => "terminal",
                 PaneContentType::Diff => "diff",
                 PaneContentType::BranchDiff => "branch-diff",
@@ -2378,7 +2376,7 @@ mod inbox_cli_tests {
 }
 
 #[cfg(test)]
-mod codex_acp_cli_tests {
+mod codex_cli_tests {
     use super::{Args, Command, PaneContentType, TabAction, parse_content_type};
     use clap::Parser as _;
 
@@ -2416,39 +2414,6 @@ mod codex_acp_cli_tests {
         assert!(Args::try_parse_from(send.into_iter().chain(["--submit"])).is_err());
         assert!(Args::try_parse_from(["agentium", "codex", "grep", "-ci", "test"]).is_ok());
         Ok(())
-    }
-
-    #[test]
-    fn codex_acp_type_survives_clap_and_ipc_parsing() {
-        let args = Args::try_parse_from([
-            "agentium",
-            "tab",
-            "new",
-            "--type",
-            "codex-acp",
-            "--title",
-            "Reviewer",
-        ])
-        .expect("ACP CLI arguments");
-        let Some(Command::Tab {
-            action:
-                TabAction::New {
-                    r#type,
-                    title,
-                    command,
-                    ..
-                },
-        }) = args.command
-        else {
-            panic!("expected tab new");
-        };
-        assert!(matches!(r#type, PaneContentType::CodexAcp));
-        assert_eq!(title.as_deref(), Some("Reviewer"));
-        assert!(command.is_empty());
-        assert!(matches!(
-            parse_content_type(Some("codex-acp")),
-            Some(agentium::PaneContentType::CodexAcp)
-        ));
     }
 }
 
@@ -2779,7 +2744,6 @@ fn cli_connection_reply(
 fn parse_content_type(value: Option<&str>) -> Option<agentium::PaneContentType> {
     Some(match value? {
         "codex" => agentium::PaneContentType::Codex { resume: None },
-        "codex-acp" => agentium::PaneContentType::CodexAcp,
         "terminal" => agentium::PaneContentType::Terminal,
         "diff" => agentium::PaneContentType::Diff,
         "branch-diff" => agentium::PaneContentType::BranchDiff,
@@ -3619,13 +3583,8 @@ fn main() {
                 eprintln!("error: use tab new --type codex in the target pane");
                 std::process::exit(1);
             }
-            if matches!(content_type, PaneContentType::CodexAcp) {
-                eprintln!("error: Codex ACP tabs do not support pane split");
-                std::process::exit(1);
-            }
             let content_type_str = match content_type {
                 PaneContentType::Codex => "codex",
-                PaneContentType::CodexAcp => "codex-acp",
                 PaneContentType::Terminal => "terminal",
                 PaneContentType::Diff => "diff",
                 PaneContentType::BranchDiff => "branch-diff",
@@ -3767,7 +3726,6 @@ fn main() {
             release_channel::init(semver::Version::new(0, 1, 0), cx);
             settings::init(cx);
             language_model::init(cx);
-            agentium::init_acp_host(cx);
 
             // The gh availability check in AgentiumApp waits for this signal:
             // Finder launches start with a minimal PATH, so probing before the
@@ -3775,7 +3733,7 @@ fn main() {
             // integration for the session.
             let (env_loaded_tx, env_loaded_rx) = futures::channel::oneshot::channel::<()>();
             let env_loaded_rx = env_loaded_rx.shared();
-            cx.set_global(agentium::codex_acp_view::LoginEnvironmentReady(env_loaded_rx.clone()));
+            cx.set_global(agentium::LoginEnvironmentReady(env_loaded_rx.clone()));
             #[cfg(unix)]
             cx.background_executor()
                 .spawn(async {
@@ -3900,7 +3858,6 @@ fn main() {
                     let theme_name_for_defaults = theme_name.clone();
                     SettingsStore::update_global(cx, |store, cx| {
                         store.update_default_settings(cx, |content| {
-                            agentium::codex_acp_view::apply_agentium_agent_defaults(content);
                             let modifiers = content
                                 .workspace
                                 .active_pane_modifiers

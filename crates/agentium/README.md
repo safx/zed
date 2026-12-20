@@ -67,51 +67,6 @@ Select the profile in Codex with `/permissions`, or set the following in Agentiu
 
 Agentium checks that Codex allows the named profile for new conversations, including `/new`. Resumes and forks keep their permissions. Agentium leaves the Codex configuration unchanged.
 
-## Experimental Codex ACP tabs
-
-Choose **Codex (ACP)** from a pane's **+** menu to open a Codex conversation in that Arena's working directory. Each tab owns its connection and session. Tabs can move between panes in the same Arena, and closing a tab terminates its adapter process group.
-
-Double-click a Codex (ACP) tab to rename it. Press Enter to save, or Escape to cancel; moving focus away also cancels the edit. Tab names must be nonempty, contain no control characters, and be unique within the Arena. The saved name is also the name used by CLI commands such as `tab send-message --title`.
-
-Install the current adapter separately:
-
-```sh
-npm install -g @agentclientprotocol/codex-acp
-```
-
-With no configuration, Agentium launches `codex-acp` using the Arena's terminal environment and PATH. If needed, set an explicit command in Agentium's settings, normally `~/.config/agentium/settings.json` on macOS:
-
-```json
-{
-  "agent_servers": {
-    "codex-acp": {
-      "type": "custom",
-      "command": "/absolute/path/to/codex-acp",
-      "args": [],
-      "env": {}
-    }
-  }
-}
-```
-
-The adapter includes a compatible Codex binary. It offers ChatGPT and API key authentication; `CODEX_API_KEY` or `OPENAI_API_KEY` can be supplied through the environment or the `env` setting. Approval and sandbox options come from the adapter's mode/config controls.
-
-Review file changes in the conversation's edit cards or its review tab, which provides **Keep All** and **Reject All** controls. Editor inline review (`single_file_review`) is not provided in this first version.
-
-Approval notifications can appear while another pane has focus, even when the Codex conversation remains visible.
-
-ACP tabs left open at Quit are restored when you next open that worktree's Arena. Closing a tab with Cmd+W or closing its Arena removes it from automatic restoration; it does not delete the adapter's conversation history. Agentium stores session IDs and fixed tab names in `codex_acp_tabs.json` in its data directory. Pane layouts and other tabs are not restored; every Arena still opens an initial terminal. A failed restore keeps the tab and offers retry. A conversation interrupted by Quit may restore partial history or report a load error.
-
-Choose **Resume Codex (ACP)…** from the same **+** menu (also available with Cmd+T) to search past conversations for the current worktree. The list shows titles and update times, newest first. Select a conversation to restore its history in a new tab; an existing tab in the same Arena is selected instead. Conversations already open in another Arena or reserved in saved restoration records cannot be opened twice. The adapter must support both session listing and history loading. If authentication is required, sign in using a new Codex (ACP) tab, then choose **Retry** in the history dialog.
-
-The history list may include conversations created in Codex CLI. Agentium cannot detect whether another process currently has the same conversation open; avoid using the same conversation simultaneously from multiple processes. Resuming restores the conversation but does not automatically send a message or restart interrupted commands.
-
-Dropping files from Finder onto the tab attaches them to the message: raster images (PNG, JPEG, GIF, WebP, BMP) become image attachments, other files and directories become `@` mentions. Pasting works the same way.
-
-Edit and terminal cards start collapsed, including restored cards. Approval content remains visible. Set `agent.expand_edit_card` or `agent.expand_terminal_card` to `true` in Agentium settings to enable automatic expansion.
-
-This feature is experimental. Automatic ACP Registry installation and remote Arenas are not available. If a directory's environment cannot be loaded, the tab shows a warning and the adapter uses the inherited environment. ACP processes receive `TERM_PROGRAM=agentium` and Agentium's `TERM_PROGRAM_VERSION`.
-
 ## Keyboard Shortcuts
 
 | Shortcut | Action |
@@ -174,7 +129,7 @@ A task names its status with `"status": "WfR"`. A status the list no longer has 
 
 **Agents** lists the task's agent tabs, including unassigned ones, with name, model and status. Click the name to open a tab or the status button to see activity and permission responses. The Coordinator has its own tab.
 
-The **To do** section is the task's own list (see *To do items* under *CLI*): choose Done / Go / Skip per item, add a note, and confirm with the button that appears above the list once something is chosen (`Cmd+Enter`): **Send** when only Go is chosen, **Close** when only Done or Skip is, **Apply** when both are. Go items stay listed as Requested until the assigned agent closes them with `todo done`. While the agent that received an item's Go is in a turn (running or asking for permission), the item's `#id` turns blue and it shows **Working**, every item of that Go at once, until the agent closes it or receives its next Go; items an agent added or took for itself never show it. When that agent's turn is cancelled or its session ends first, the item shows **Interrupted** until Go sends it again: Claude Code is seen stopping through its `caffeinate` child on macOS, 5 to 8 seconds late, and a Codex ACP tab at once. **Withdraw Request** on an item's right-click menu returns a requested proposal to Assigned without telling the agent. None of this survives a restart. Done and Skip close them at once and they move to the folded Done history, which is persisted. Choices and note drafts survive switching tasks. A closed assignee is restored from its row before sending. **Assign…** lists the task's open agent tabs and, below them, **New Claude Code** and **New Codex** for the item's arena (reopening it when closed), or one entry per arena of the task when the item has none; the chosen arena becomes the item's default, which "New Claude Code in another arena…" changes. The new tab is assigned as soon as its session is reported; the item shows the wait with Cancel, and an error with Dismiss when the tab closes first or no session arrives within 3 minutes. A Pick item's assignee row carries the session's status button, which opens its activity.
+The **To do** section is the task's own list (see *To do items* under *CLI*): choose Done / Go / Skip per item, add a note, and confirm with the button that appears above the list once something is chosen (`Cmd+Enter`): **Send** when only Go is chosen, **Close** when only Done or Skip is, **Apply** when both are. Go items stay listed as Requested until the assigned agent closes them with `todo done`. While the agent that received an item's Go is in a turn (running or asking for permission), the item's `#id` turns blue and it shows **Working**, every item of that Go at once, until the agent closes it or receives its next Go; items an agent added or took for itself never show it. When that agent's turn is cancelled or its session ends first, the item shows **Interrupted** until Go sends it again: Claude Code is seen stopping through its `caffeinate` child on macOS, 5 to 8 seconds late. **Withdraw Request** on an item's right-click menu returns a requested proposal to Assigned without telling the agent. None of this survives a restart. Done and Skip close them at once and they move to the folded Done history, which is persisted. Choices and note drafts survive switching tasks. A closed assignee is restored from its row before sending. **Assign…** lists the task's open agent tabs and, below them, **New Claude Code** and **New Codex** for the item's arena (reopening it when closed), or one entry per arena of the task when the item has none; the chosen arena becomes the item's default, which "New Claude Code in another arena…" changes. The new tab is assigned as soon as its session is reported; the item shows the wait with Cancel, and an error with Dismiss when the tab closes first or no session arrives within 3 minutes. A Pick item's assignee row carries the session's status button, which opens its activity.
 
 Use a Plan for the sequence of work and a proposal for each outcome the user can independently approve or skip. For example, preparing a PR for merge can be one proposal covering several steps. **Pick** shows proposals linked to any current step (in progress, waiting or blocked). Each active plan with no current step uses its first unfinished step. A shared proposal appears once. **Other proposals** shows unlinked titles when there is an active plan. Expand a title for details. Without an active plan, unlinked proposals keep their full cards.
 
@@ -198,7 +153,7 @@ When several steps in one plan share an item, only one step shows its title and 
 
 Bold text marks work in progress or ready for action. Waiting and future work uses regular text. Completed items and answered questions use muted text. A You do item stays in regular text while its step is pending and can remain bold after the step finishes. A requested proposal on a future step becomes bold when its agent starts working on it. Completing an item leaves the plan unchanged.
 
-Each task can have one active plan per Claude Code session, Codex conversation or Codex ACP tab, with or without an issue or Coordinator. Plans survive closing the tab and reopening the app. A closed agent’s plan starts folded and another agent can adopt it after review. A resumed session keeps ownership until someone adopts its plan. Proposals from a peer or the Coordinator appear under **Proposed changes** at the bottom of the plan. Expand the heading to read them. Proposals do not send messages or start agent turns. Agentium stores plans, proposals and the last viewed documents in `plans.json` in its data directory. The [agentium-inbox skill](skills/agentium-inbox/SKILL.md) describes when to maintain plans.
+Each task can have one active plan per Claude Code session or Codex conversation, with or without an issue or Coordinator. Plans survive closing the tab and reopening the app. A closed agent’s plan starts folded and another agent can adopt it after review. A resumed session keeps ownership until someone adopts its plan. Proposals from a peer or the Coordinator appear under **Proposed changes** at the bottom of the plan. Expand the heading to read them. Proposals do not send messages or start agent turns. Agentium stores plans, proposals and the last viewed documents in `plans.json` in its data directory. The [agentium-inbox skill](skills/agentium-inbox/SKILL.md) describes when to maintain plans.
 
 Choose **Archive** on a plan card to put it aside. Open **Archived** under Plans to review the history, including plans from closed tabs. **Unarchive** restores a plan to its original owner. If that owner already has an active plan here, archive the active plan first. Both operations preserve steps, links, proposals and To do assignments. Completing all steps and closing an agent tab leave the plan in the active list. The Coordinator checks active plans only.
 
@@ -206,7 +161,7 @@ Choose **Archive** on a plan card to put it aside. Open **Archived** under Plans
 
 Right-click **Coordinator** beside **Overview** to pick a Claude model (Haiku, Sonnet or Opus) and enable the task's coordinator. Disable it to change models. Changing models starts a fresh session. Existing Summary only sessions are disabled on upgrade. Existing Claude Limited auto sessions keep their settings and progress. The Coordinator runs in the shared `coordinator` directory outside the task's arenas, using Claude Code hooks. A first start opens its tab for folder trust. Use the tab to talk to it and respond to permission prompts. Its dot shows running, waiting for permission, error or idle. Use **Retry** after an error or **New Session** to replace the conversation.
 
-The Coordinator receives new Inbox events (questions, finished or failed turns, CI failures) and the latest agent turns. Claude Code hooks send request and response text. Managed Codex tabs and Codex ACP provide messages excluding reasoning and unfinished responses. Codex launched in a plain shell does not provide these turns. A shared arena routes a turn to the selected task if it contains the arena, otherwise the first containing task. A task switch does not duplicate an already delivered turn. The session, latest turn sources and delivery state are saved in `task_coordinators.json`. A version 1 file is backed up as `task_coordinators.v1.json` during conversion.
+The Coordinator receives new Inbox events (questions, completed turns, CI failures) and the latest agent turns. Claude Code hooks send request and response text. Managed Codex tabs provide messages excluding reasoning and unfinished responses. Codex launched in a plain shell does not provide these turns. A shared arena routes a turn to the selected task if it contains the arena, otherwise the first containing task. A task switch does not duplicate an already delivered turn. The session, latest turn sources and delivery state are saved in `task_coordinators.json`. A version 1 file is backed up as `task_coordinators.v1.json` during conversion.
 
 With each batch, the Coordinator checks the affected agents’ plans for missed progress updates. It uses the plan ID for the session in this task, even when several tabs have the same name. If a working To do spans several steps and the current step is unclear, the Coordinator can propose that the owner clarify it. The owner reviews the suggestion when continuing work. This check runs on incoming events and turns. It has no timer of its own.
 
@@ -248,33 +203,31 @@ Add a new tab to the active pane of an arena.
 agentium tab new [--type <TYPE>] [--resume <THREAD_ID>] [--title <TITLE>] [--arena <PATH>] [-- <COMMAND>...]
 ```
 
-- `--type` — content type: `terminal` (default), `codex`, `codex-acp`, `diff`, `branch-diff`, `git-status`, `project-search`, `git-graph`
+- `--type` — content type: `terminal` (default), `codex`, `diff`, `branch-diff`, `git-status`, `project-search`, `git-graph`
 - `--resume` — open a Codex conversation by UUID with `--type codex`
-- `--title` — fixed Codex or ACP tab name, or terminal title override when a command is given
+- `--title` — fixed Codex tab name, or terminal title override when a command is given
 - `--arena` — arena worktree to add the tab to; defaults to the arena the command runs in (process ancestry, then current directory). A caller outside every arena, such as a shell in another terminal app, gets the active arena. `terminal` and `codex` tabs can be added to a background arena
 
-For example, `agentium tab new --type codex-acp --title Codex-Review` creates an independent conversation. Its tab name stays fixed when the agent changes the conversation title. Without `--title`, names are allocated as `Codex ACP`, `Codex ACP 2`, and so on. ACP tabs reject a trailing terminal command and do not support `pane split`.
+For example, `agentium tab new --type codex --title Codex-Review` opens a managed Codex tab. Use `--resume <thread-id>` to reopen a conversation.
 
 ### `agentium tab send-message`
 
-Insert text into the terminal or ACP tab whose title matches and optionally submit it. Fails unless exactly one tab in the target arena matches. For terminal tabs, it also refuses, sending nothing, when the target's foreground process is not a coding agent (`claude` or `codex`): text pasted into a shell, or into any other program that later exits back to the shell (including this CLI, when sending to its own tab), runs as a command outside any agent sandbox. It also refuses when the target is waiting for a permission answer (the text would answer the dialog without the user).
+Insert text into the terminal or managed Codex tab whose title matches and optionally submit it. Fails unless exactly one tab in the target arena matches. For terminal tabs, it also refuses, sending nothing, when the target's foreground process is not a coding agent (`claude` or `codex`): text pasted into a shell, or into any other program that later exits back to the shell (including this CLI, when sending to its own tab), runs as a command outside any agent sandbox. It also refuses when the target is waiting for a permission answer (the text would answer the dialog without the user).
 
 ```
 agentium tab send-message --title <TITLE> [--arena <PATH>] [--submit | --steer] [--from <SENDER>] <MESSAGE>
 ```
 
 - `--arena` — arena worktree to search; defaults to the arena the command runs in (process ancestry, then current directory)
-- `--submit` — queue a message in managed Codex, send Enter for another terminal or send the ACP message. Codex processes queued messages after the current turn. CLI success means Codex acknowledged the request. Check the TUI before retrying a timeout.
+- `--submit` — queue a message in managed Codex or send Enter for another terminal. Codex processes queued messages after the current turn. CLI success means Codex acknowledged the request. Check the TUI before retrying a timeout.
 - `--steer` — add input to a running managed Codex turn. Omitting both flags leaves a draft.
 - `--from` — sender title to show when the sending tab cannot be verified. Needed when the command runs outside the tab's process tree, such as Codex 0.159+, which runs commands (including `!`) under its shared app-server daemon
 
 Every non-empty message starts with a sender line on its own line, even if the message itself begins with `[from:`. The app identifies the sender from the CLI process's PID as reported by the kernel (`LOCAL_PEERPID`) and its ancestry, not from anything the CLI sends: a verified tab shows as `[from: <tab title>]`, otherwise the line is `[from: <--from value> (unverified)]`, or `[from: unknown (unverified)]` with a warning on stderr. `--from` is ignored, with a warning, when it disagrees with a verified tab. `]` and control characters are removed from names so the line cannot be closed early or split. A verified title is still the sender tab's current title, which a program in that tab may be able to change.
 
-ACP messages go to the root conversation. ACP tabs reject messages while running, awaiting approval or another answer, connecting, restoring, or showing an error. They also reject messages when a draft, attachment, edited message, or queued message already exists. Sending to a hidden Arena does not change focus. CLI success means the input was accepted; a later connection or model error appears in the conversation.
-
 ### `agentium tab log`
 
-Print the last lines of the terminal tab whose title matches, as plain text. ACP tabs do not support this command. Fails unless exactly one tab in the target arena matches.
+Print the last lines of the terminal tab whose title matches, as plain text. Fails unless exactly one tab in the target arena matches.
 
 ```
 agentium tab log --title <TITLE> [--arena <PATH>] [-n|--lines <N>]
@@ -290,7 +243,7 @@ agentium tab self [--json]
 agentium tab list [--arena <PATH>] [--json]
 ```
 
-`self` resolves a terminal by its shell PID, a managed Codex tab by its app server PID or an ACP tab by its live adapter PID in the caller ancestry. Detached processes may not resolve. `list` prints title, kind (`terminal`, `codex`, `codex-acp`, or `other`), and state. Managed Codex tabs include `thread_id` in JSON when known. Restored tabs show `sleeping` until resumed. ACP states are `idle`, `running`, `permission`, `ready`, and `error`; connecting and restoring tabs also appear as `idle` but reject messages until ready. Other items have a null state. All `agentium tab` subcommands use the CLI socket `~/.local/share/agentium/agentium-cli.sock`; the Claude Code sandbox needs it in `sandbox.network.allowUnixSockets`.
+`self` resolves a terminal by its shell PID or a managed Codex tab by its app server PID in the caller ancestry. Detached processes may not resolve. `list` prints title, kind (`terminal`, `codex`, or `other`), and state. Managed Codex tabs include `thread_id` in JSON when known. Restored tabs show `sleeping` until resumed. Other items have a null state. All `agentium tab` subcommands use the CLI socket `~/.local/share/agentium/agentium-cli.sock`; the Claude Code sandbox needs it in `sandbox.network.allowUnixSockets`.
 
 ### `agentium plan`
 
@@ -392,7 +345,7 @@ Claude Code hook integration. Events: `session-start`, `session-end`, `stop`, `n
 
 ### `agentium claude statusline`
 
-Claude Code statusline pass-through. Reads JSON from stdin, writes it back to stdout unchanged, and sends rate limit data and the session’s model to the running Agentium instance via IPC. Task Overview displays the latest reported Claude model and the selected Codex ACP model for each agent. Claude model changes appear on the next statusline update.
+Claude Code statusline pass-through. Reads JSON from stdin, writes it back to stdout unchanged, and sends rate limit data and the session’s model to the running Agentium instance via IPC. Task Overview displays the latest reported Claude model and the selected Codex model for each agent. Claude model changes appear on the next statusline update.
 
 ### `agentium claude sessions`
 

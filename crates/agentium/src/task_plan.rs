@@ -371,7 +371,7 @@ impl Actor {
     fn owner(&self) -> Result<&InboxAsker> {
         self.session
             .as_ref()
-            .context("Only a Claude Code, Codex or Codex ACP agent can own a plan")
+            .context("Only a Claude Code or Codex agent can own a plan")
     }
 }
 
@@ -834,7 +834,7 @@ impl AgentiumApp {
                 session: Some(
                     caller
                         .asker
-                        .context("Run this command from Claude Code, Codex or Codex ACP")?,
+                        .context("Run this command from Claude Code or Codex")?,
                 ),
                 name: self.tab_info(caller.item.as_ref(), &arena, cx).title,
             }
@@ -874,8 +874,8 @@ mod tests {
     fn agent(task: Uuid) -> Actor {
         Actor {
             task,
-            session: Some(InboxAsker::CodexAcp {
-                saved_id: Uuid::new_v4(),
+            session: Some(InboxAsker::Codex {
+                thread_id: Uuid::new_v4(),
             }),
             name: "Codex".into(),
         }

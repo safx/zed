@@ -712,7 +712,7 @@ impl Conversation {
     }
 }
 
-pub struct RootThreadUpdated;
+pub(crate) struct RootThreadUpdated;
 
 impl EventEmitter<RootThreadUpdated> for ConversationView {}
 
@@ -832,7 +832,6 @@ pub struct ConversationView {
     workspace: WeakEntity<Workspace>,
     project: Entity<Project>,
     thread_store: Option<Entity<ThreadStore>>,
-    initial_work_dirs: Option<PathList>,
     pub(crate) thread_id: ThreadId,
     pub(crate) root_session_id: Option<acp_v2::SessionId>,
     server_state: ServerState,
@@ -840,7 +839,6 @@ pub struct ConversationView {
     saved_submissions: Vec<SavedSubmission>,
     pending_selections: Vec<AgentContextSelection>,
     focus_handle: FocusHandle,
-    completion_notifications_enabled: bool,
     notification_tag: Option<NotificationTag>,
     notification_for_action: bool,
     notification_subscriptions: Vec<Subscription>,
@@ -857,16 +855,6 @@ pub struct ConversationView {
     _subscriptions: Vec<Subscription>,
 }
 
-/// Whether a message from outside the conversation (another program) can be
-/// sent now, must wait (the user or the agent is busy with it), or cannot
-/// be sent until someone fixes the conversation.
-#[derive(Clone, Debug, PartialEq)]
-pub enum ExternalMessageReadiness {
-    Ready,
-    Wait(SharedString),
-    Fatal(SharedString),
-}
-
 impl ConversationView {
     fn agent_display_name(&self, connection: &dyn AgentConnection, cx: &App) -> SharedString {
         let id = self.agent.agent_id();
@@ -875,82 +863,6 @@ impl ConversationView {
             .agent_display_name(&id)
             .or_else(|| connection.agent_display_name().map(SharedString::from))
             .unwrap_or(id.0)
-    }
-
-    /// Checked without side effects, so a sender can wait instead of
-    /// failing when the conversation is only busy.
-    pub fn external_message_readiness(&self, cx: &App) -> ExternalMessageReadiness {
-        let Some(connected) = self.as_connected() else {
-            return ExternalMessageReadiness::Wait(
-                "The conversation is connecting or restoring".into(),
-            );
-        };
-        if !connected.auth_state.is_ok() {
-            return ExternalMessageReadiness::Fatal(
-                "The conversation requires authentication".into(),
-            );
-        }
-        if connected
-            .conversation
-            .read(cx)
-            .threads
-            .values()
-            .any(|thread| thread.read(cx).is_waiting_for_confirmation())
-        {
-            return ExternalMessageReadiness::Wait(
-                "The conversation is waiting for a permission answer; ask the user instead".into(),
-            );
-        }
-        if connected
-            .connection
-            .request_elicitations()
-            .is_some_and(|store| {
-                store.read(cx).elicitations().iter().any(|elicitation| {
-                    matches!(elicitation.status, ElicitationStatus::Pending { .. })
-                })
-            })
-        {
-            return ExternalMessageReadiness::Wait(
-                "The conversation is waiting for an answer; ask the user instead".into(),
-            );
-        }
-        match self.root_thread_view() {
-            Some(thread_view) => thread_view.read(cx).external_message_readiness(cx),
-            None => ExternalMessageReadiness::Wait("The conversation has no root thread".into()),
-        }
-    }
-
-    pub fn insert_external_message(
-        &mut self,
-        text: &str,
-        submit: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Result<()> {
-        match self.external_message_readiness(cx) {
-            ExternalMessageReadiness::Ready => {}
-            ExternalMessageReadiness::Wait(reason) | ExternalMessageReadiness::Fatal(reason) => {
-                anyhow::bail!("{reason}")
-            }
-        }
-        let thread_view = self
-            .root_thread_view()
-            .context("The conversation has no root thread")?;
-        thread_view.update(cx, |view, cx| {
-            view.message_editor
-                .update(cx, |editor, cx| editor.insert_text(text, window, cx));
-            if submit {
-                view.send(window, cx);
-            }
-        });
-        Ok(())
-    }
-
-    pub fn load_error(&self) -> Option<&LoadError> {
-        match &self.server_state {
-            ServerState::LoadError { error } => Some(error),
-            _ => None,
-        }
     }
 
     pub fn has_auth_methods(&self) -> bool {
@@ -1011,7 +923,7 @@ impl ConversationView {
         })
     }
 
-    pub fn root_thread(&self, cx: &App) -> Option<Entity<AcpThread>> {
+    pub(crate) fn root_thread(&self, cx: &App) -> Option<Entity<AcpThread>> {
         self.root_thread_view()
             .map(|view| view.read(cx).thread.clone())
     }
@@ -1210,7 +1122,6 @@ impl ConversationView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let initial_work_dirs = work_dirs.clone();
         let agent_server_store = project.read(cx).agent_server_store().clone();
         let code_span_resolver = AgentCodeSpanResolver::new(&project.downgrade(), cx);
         let mut subscriptions = vec![
@@ -1278,9 +1189,7 @@ impl ConversationView {
             ),
             recovery: None,
             saved_submissions: Vec::new(),
-            initial_work_dirs,
             pending_selections: Vec::new(),
-            completion_notifications_enabled: true,
             notification_tag: None,
             notification_for_action: false,
             notification_subscriptions: Vec::new(),
@@ -1426,7 +1335,7 @@ impl ConversationView {
             self.connection_store.clone(),
             self.connection_key.clone(),
             resume_session_id,
-            work_dirs.or_else(|| self.initial_work_dirs.clone()),
+            work_dirs,
             title,
             self.project.clone(),
             None,
@@ -2064,7 +1973,7 @@ impl ConversationView {
         cx: &mut Context<Self>,
     ) {
         // Reattachment after observation loss must not reuse the cached, closed connection.
-        if self.recovery.is_some() || cx.try_global::<crate::AgentUiHost>().is_some() {
+        if self.recovery.is_some() {
             return;
         }
         // If we're in a LoadError state OR have a thread_error set (which can happen
@@ -2409,12 +2318,7 @@ impl ConversationView {
                 // Skip notifying when a queued message was just auto-sent: the agent
                 // is not actually idle and a notification here would fire just before the
                 // next turn starts.
-                if !sent_queued_message
-                    && self.completion_notifications_enabled
-                    && cx.try_global::<crate::AgentUiHost>().is_none_or(|host| {
-                        (host.should_notify_on_completion)(thread.read(cx), cx)
-                    })
-                {
+                if !sent_queued_message {
                     let used_tools = thread.read(cx).used_tools_since_last_user_message();
                     self.notify_with_sound(
                         if used_tools {
@@ -2641,7 +2545,6 @@ impl ConversationView {
                         let login = login_task.await?;
                         this.update_in(cx, |_this, window, cx| {
                             Self::spawn_external_agent_login(
-                                cx.entity_id(),
                                 login,
                                 workspace,
                                 project,
@@ -2881,7 +2784,6 @@ impl ConversationView {
     }
 
     fn spawn_external_agent_login(
-        conversation_id: gpui::EntityId,
         login: task::SpawnInTerminal,
         workspace: Entity<Workspace>,
         project: Entity<Project>,
@@ -2890,13 +2792,9 @@ impl ConversationView {
         window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<()>> {
-        let terminal_panel = workspace.read(cx).panel::<TerminalPanel>(cx);
-        let host_spawn = cx
-            .try_global::<crate::AgentUiHost>()
-            .map(|host| host.spawn_terminal_login);
-        if terminal_panel.is_none() && host_spawn.is_none() {
+        let Some(terminal_panel) = workspace.read(cx).panel::<TerminalPanel>(cx) else {
             return Task::ready(Err(anyhow!("Terminal panel is unavailable")));
-        }
+        };
 
         window.spawn(cx, async move |cx| {
             let mut task = project
@@ -2907,22 +2805,16 @@ impl ConversationView {
                 })
                 .await?;
             task.shell = task::Shell::WithArguments {
-                program: task.command.take().context("Login command is missing")?,
+                program: task.command.take().expect("login command should be set"),
                 args: std::mem::take(&mut task.args),
                 title_override: None,
             };
 
-            let terminal = if let Some(spawn) = host_spawn {
-                cx.update(|window, cx| spawn(conversation_id, task, project.clone(), window, cx))?
-                    .await?
-            } else {
-                terminal_panel
-                    .context("Terminal panel is unavailable")?
-                    .update_in(cx, |terminal_panel, window, cx| {
-                        terminal_panel.spawn_task(&task, window, cx)
-                    })?
-                    .await?
-            };
+            let terminal = terminal_panel
+                .update_in(cx, |terminal_panel, window, cx| {
+                    terminal_panel.spawn_task(&task, window, cx)
+                })?
+                .await?;
 
             let success_patterns = match method.0.as_ref() {
                 "claude-login" | GEMINI_TERMINAL_AUTH_METHOD_ID => vec![
@@ -2985,7 +2877,6 @@ impl ConversationView {
                             return cx
                                 .update(|window, cx| {
                                     Self::spawn_external_agent_login(
-                                        conversation_id,
                                         login,
                                         workspace,
                                         project.clone(),
@@ -3531,16 +3422,6 @@ impl ConversationView {
                     message.push_str("\n");
                     message.push_str(stderr);
                 };
-                if cx.try_global::<crate::AgentUiHost>().is_some()
-                    && self.agent.agent_id().as_ref() == agent_servers::CODEX_ID
-                    && status.code() == Some(127)
-                {
-                    message.push_str(&format!(
-                        "\nInstall @agentclientprotocol/codex-acp and make codex-acp available on PATH, or configure agent_servers.codex-acp in {} with type custom and an absolute command path.",
-                        paths::settings_file().display()
-                    ));
-                    message.push_str("\n{\"agent_servers\":{\"codex-acp\":{\"type\":\"custom\",\"command\":\"/absolute/path/to/codex-acp\",\"args\":[],\"env\":{}}}}");
-                }
                 ("Failed to Launch", message)
             }
             LoadError::Other(msg) => ("Failed to Launch", msg.to_string()),
@@ -3642,10 +3523,6 @@ impl ConversationView {
         )
     }
 
-    pub fn set_completion_notifications_enabled(&mut self, enabled: bool) {
-        self.completion_notifications_enabled = enabled;
-    }
-
     fn notify_with_sound(
         &mut self,
         caption: impl Into<SharedString>,
@@ -3700,10 +3577,6 @@ impl ConversationView {
             return false;
         }
 
-        if let Some(host) = cx.try_global::<crate::AgentUiHost>() {
-            return (host.is_conversation_visible)(cx.entity_id(), window, cx);
-        }
-
         if let Some(multi_workspace) = window.root::<MultiWorkspace>().flatten() {
             self.is_visible(&multi_workspace, cx)
         } else {
@@ -3715,7 +3588,14 @@ impl ConversationView {
 
     #[cfg(feature = "audio")]
     fn play_notification_sound(&self, window: &Window, cx: &mut Context<Self>) {
-        let visible = self.agent_status_visible(window, cx);
+        let visible = window.is_window_active()
+            && if let Some(mw) = window.root::<MultiWorkspace>().flatten() {
+                self.is_visible(&mw, cx)
+            } else {
+                self.workspace
+                    .upgrade()
+                    .is_some_and(|workspace| self.is_visible_in_agent_panel(&workspace, cx))
+            };
         let settings = AgentSettings::get_global(cx);
         if settings.play_sound_when_agent_done.should_play(visible) {
             Audio::play_sound(Sound::AgentDone, cx);
@@ -3843,26 +3723,11 @@ impl ConversationView {
             Some(project_name) => format!("{caption} · {project_name}").into(),
             None => caption,
         };
-        let host_activate = cx
-            .try_global::<crate::AgentUiHost>()
-            .map(|host| host.activate_conversation);
-        let window_handle = window.window_handle();
-        let conversation_id = cx.entity_id();
         super::system_notifications::show(cx, tag.clone(), title, body, move |cx| {
             if let Some(view) = view.upgrade() {
                 view.update(cx, |view, cx| {
                     view.dismiss_notifications(cx);
                 });
-            }
-            if let Some(activate) = host_activate {
-                cx.activate(true);
-                window_handle
-                    .update(cx, |_, window, cx| {
-                        activate(conversation_id, window, cx);
-                        window.activate_window();
-                    })
-                    .log_err();
-                return;
             }
             let Some(handle) = handle else { return };
             cx.activate(true);
@@ -3931,7 +3796,7 @@ impl ConversationView {
         }
     }
 
-    pub fn dismiss_notifications(&mut self, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn dismiss_notifications(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(tag) = self.notification_tag.take() else {
             return false;
         };
@@ -4570,105 +4435,6 @@ pub(crate) mod tests {
     use crate::thread_metadata_store::ThreadMetadataStore;
 
     use super::*;
-
-    #[gpui::test]
-    async fn test_external_message_rejects_loading_queue_and_child_permission(
-        cx: &mut TestAppContext,
-    ) {
-        init_test(cx);
-        let (view, cx) = setup_conversation_view(StubAgentServer::default_response(), cx).await;
-        let root_view = active_thread(&view, cx);
-        let root = root_view.read_with(cx, |view, _| view.thread.clone());
-        let editor = root_view.read_with(cx, |view, _| view.message_editor.clone());
-
-        let readiness = |view: &Entity<ConversationView>, cx: &mut VisualTestContext| {
-            view.read_with(cx, |view, cx| view.external_message_readiness(cx))
-        };
-        assert_eq!(readiness(&view, cx), ExternalMessageReadiness::Ready);
-        root_view.update(cx, |view, _| view.is_loading_contents = true);
-        assert!(matches!(readiness(&view, cx), ExternalMessageReadiness::Wait(_)));
-        view.update_in(cx, |view, window, cx| {
-            assert!(
-                view.insert_external_message("blocked", true, window, cx)
-                    .is_err()
-            );
-        });
-        assert!(
-            editor
-                .read_with(cx, |editor, cx| editor.text(cx))
-                .is_empty()
-        );
-        root_view.update(cx, |view, _| view.is_loading_contents = false);
-
-        let child = view.update(cx, |view, cx| {
-            let child = create_test_acp_thread(
-                Some(root.read(cx).session_id().clone()),
-                "external-message-child",
-                Rc::new(StubAgentConnection::new()),
-                view.project.clone(),
-                cx,
-            );
-            view.as_connected()
-                .expect("connected")
-                .conversation
-                .update(cx, |conversation, cx| {
-                    conversation.register_thread(child.clone(), cx);
-                });
-            child
-        });
-        let request = generic_permission_prompt(&child, None, cx);
-        let (request_id, _response) = request_test_generic_permission(&child, request, cx);
-        assert!(matches!(readiness(&view, cx), ExternalMessageReadiness::Wait(_)));
-        view.update_in(cx, |view, window, cx| {
-            let error = view
-                .insert_external_message("blocked", true, window, cx)
-                .expect_err("child permission");
-            assert!(error.to_string().contains("permission"));
-            assert!(child.read(cx).permission_request(request_id).is_some());
-        });
-        assert!(
-            editor
-                .read_with(cx, |editor, cx| editor.text(cx))
-                .is_empty()
-        );
-        view.read_with(cx, |view, _| {
-            view.as_connected().expect("connected").conversation.clone()
-        })
-        .update(cx, |conversation, cx| {
-            conversation.threads.remove(child.read(cx).session_id());
-        });
-
-        root_view.update_in(cx, |view, window, cx| {
-            view.add_to_queue(
-                vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
-                    "queued",
-                ))],
-                vec![],
-                window,
-                cx,
-            );
-        });
-        assert_eq!(
-            readiness(&view, cx),
-            ExternalMessageReadiness::Wait("The conversation has a pending message".into())
-        );
-        view.update_in(cx, |view, window, cx| {
-            let error = view
-                .insert_external_message("blocked", true, window, cx)
-                .expect_err("queued message");
-            assert!(error.to_string().contains("pending message"));
-        });
-        assert!(
-            editor
-                .read_with(cx, |editor, cx| editor.text(cx))
-                .is_empty()
-        );
-        assert!(root.read_with(cx, |thread, _| thread.entries().is_empty()));
-        assert_eq!(
-            root_view.read_with(cx, |view, _| view.message_queue.len()),
-            1
-        );
-    }
 
     #[test]
     fn test_thread_error_protocol_codes_preserve_context_and_data() {
@@ -5371,15 +5137,6 @@ pub(crate) mod tests {
             );
         });
 
-        conversation_view.update_in(cx, |view, window, cx| {
-            assert!(
-                view.insert_external_message("cannot answer an elicitation", true, window, cx)
-                    .is_err()
-            );
-            if let Some(thread) = view.root_thread_view() {
-                assert!(thread.read(cx).message_editor.read(cx).text(cx).is_empty());
-            }
-        });
         assert_eq!(*response.lock(), None);
         let weak_view = conversation_view.downgrade();
         drop(conversation_view);
@@ -5981,25 +5738,6 @@ pub(crate) mod tests {
         cx.run_until_parked();
         assert_eq!(cx.delivered_system_notifications().len(), 1);
         assert_eq!(cx.delivered_system_notifications()[0].body, completion);
-    }
-
-    #[gpui::test]
-    async fn test_completion_notifications_can_be_disabled_for_background_agents(
-        cx: &mut TestAppContext,
-    ) {
-        init_test(cx);
-        let (conversation_view, cx) =
-            setup_conversation_view(StubAgentServer::default_response(), cx).await;
-        conversation_view.update(cx, |conversation, _| {
-            conversation.set_completion_notifications_enabled(false);
-        });
-        message_editor(&conversation_view, cx).update_in(cx, |editor, window, cx| {
-            editor.set_text("Hello", window, cx);
-        });
-        cx.deactivate_window();
-        active_thread(&conversation_view, cx).update_in(cx, |view, window, cx| view.send(window, cx));
-        cx.run_until_parked();
-        assert!(cx.delivered_system_notifications().is_empty());
     }
 
     #[gpui::test]
