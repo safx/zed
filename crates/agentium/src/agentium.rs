@@ -3199,7 +3199,7 @@ impl AgentiumApp {
                     .get(&item.item_id())
                     .map(|tab| tab.state());
                 if let Some(state) = state
-                    && let Some(thread_id) = state.thread_id
+                    && let Some(thread_id) = state.loaded_thread()
                 {
                     stopped.push((thread_id, state.persisted));
                 }
@@ -3794,7 +3794,7 @@ impl AgentiumApp {
             } else {
                 "other"
             },
-            thread_id: codex.and_then(|state| state.thread_id),
+            thread_id: codex.and_then(|state| state.loaded_thread()),
             state: self.item_state(item, cx),
             arena: arena.read(cx).working_directory.clone(),
         }
@@ -4153,7 +4153,7 @@ impl AgentiumApp {
             .get(&item.item_id())
         {
             tab.state()
-                .thread_id
+                .loaded_thread()
                 .context("Codex is switching conversations")?;
         }
         let arena_index = self.arenas.iter().position(|candidate| *candidate == arena);
@@ -5231,7 +5231,7 @@ impl AgentiumApp {
         {
             return tab
                 .state()
-                .thread_id
+                .loaded_thread()
                 .map(|thread_id| InboxAsker::Codex { thread_id });
         }
         let shell_pid = self.terminal_shell_pid(item, cx)?;
@@ -5256,7 +5256,7 @@ impl AgentiumApp {
                     .native_codex
                     .borrow()
                     .get(&tab.item.id())
-                    .and_then(|tab| tab.state().thread_id)
+                    .and_then(|tab| tab.state().loaded_thread())
                     != Some(*thread_id);
             }
             false

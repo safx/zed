@@ -446,7 +446,7 @@ impl Arena {
                                     cx.emit(ArenaEvent::CodexLimits(limits))
                                 }
                                 crate::codex_native::Event::State(state) => {
-                                    if let Some(id) = state.thread_id {
+                                    if let Some(id) = state.loaded_thread() {
                                         if let Some((thread_id, persisted)) = last
                                             && thread_id != id
                                         {
@@ -752,7 +752,7 @@ impl Arena {
                                     .map(|tab| tab.state())
                             })?
                             .ok_or_else(|| anyhow::anyhow!("Codex closed during startup"))?;
-                        if let Some(thread_id) = state.thread_id {
+                        if let Some(thread_id) = state.loaded_thread() {
                             anyhow::ensure!(
                                 resume.is_none_or(|expected| expected == thread_id),
                                 "Codex opened a different thread"

@@ -1057,6 +1057,7 @@ impl AgentiumApp {
             .get(&item.item_id())
         {
             let state = tab.state();
+            let thread_id = state.loaded_thread()?;
             let mut source = state.source?.as_ref().clone();
             if source.request.is_empty() {
                 return None;
@@ -1064,7 +1065,7 @@ impl AgentiumApp {
             if state.status != Some(crate::arena::TitleState::Idle) {
                 source.response.clear();
             }
-            return Some((format!("codex-thread:{}", state.thread_id?), source));
+            return Some((format!("codex-thread:{thread_id}"), source));
         }
         let InboxAsker::ClaudeSession { session_id } = self.inbox_asker(item, cx)? else {
             return None;
