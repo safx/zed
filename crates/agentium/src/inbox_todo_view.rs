@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
@@ -670,10 +670,10 @@ pub(crate) struct InboxTodos {
     /// note starts over. Cleared once the item is Requested or the choice
     /// changes.
     delivered: HashMap<u64, (Option<String>, Vec<InboxAsker>)>,
-    /// Sessions that received Go for an item and still hold it: until they
-    /// close it, receive their next Go, or stop short. Not persisted, as the
-    /// session states it is read against are not.
+    /// Claude holds its most recent Go. Codex can buffer several requests
+    /// while busy, so only the inputs of the current turn count as held.
     holders: HashMap<u64, Vec<InboxAsker>>,
+    codex_queues: HashMap<Uuid, BTreeSet<u64>>,
     /// Requested items whose last holder stopped short (a cancelled turn, an
     /// ended session) before closing them.
     interrupted: HashSet<u64>,
@@ -706,6 +706,7 @@ impl InboxTodos {
             choices: HashMap::new(),
             delivered: HashMap::new(),
             holders: HashMap::new(),
+            codex_queues: HashMap::new(),
             interrupted: HashSet::new(),
             migrated,
             path,
@@ -979,6 +980,10 @@ impl InboxTodos {
     /// Takes the request back without telling the agent: the item returns to
     /// Assigned, and Go sends it again.
     pub(crate) fn withdraw(&mut self, todo_id: u64, cx: &mut Context<Self>) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.item(todo_id).is_some_and(|item| self.queued(item)),
+            "#{todo_id} is still queued in Codex"
+        );
         let item = self.item_mut(todo_id)?;
         anyhow::ensure!(
             item.kind == InboxTodoKind::Proposal && item.state == TodoState::Requested,
@@ -1002,12 +1007,56 @@ impl InboxTodos {
         self.holders.get(&todo_id).map(Vec::as_slice).unwrap_or_default()
     }
 
+    pub(crate) fn queued(&self, item: &TodoItem) -> bool {
+        item.assigned.iter().any(|assignee| {
+            matches!(&assignee.asker, InboxAsker::Codex { thread_id }
+                if self.codex_queues.get(thread_id).is_some_and(|ids| ids.contains(&item.id)))
+        })
+    }
+
+    pub(crate) fn sync_codex(
+        &mut self,
+        thread_id: Uuid,
+        activity: &crate::codex_native::TodoActivity,
+        cx: &mut Context<Self>,
+    ) {
+        let asker = InboxAsker::Codex { thread_id };
+        let mut changed = false;
+        for id in self.held_by(&asker) {
+            if !activity.working.contains(&id) {
+                self.release(id, &asker);
+                changed = true;
+            }
+        }
+        for &id in &activity.working {
+            if !self.holders(id).contains(&asker)
+                && self.item(id).is_some_and(|item| item.is_open() && item.is_assigned_to(&asker))
+            {
+                self.holders.entry(id).or_default().push(asker.clone());
+                self.interrupted.remove(&id);
+                changed = true;
+            }
+        }
+        if activity.queued.is_empty() {
+            changed |= self.codex_queues.remove(&thread_id).is_some();
+        } else if self.codex_queues.get(&thread_id) != Some(&activity.queued) {
+            self.codex_queues.insert(thread_id, activity.queued.clone());
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
     pub(crate) fn status(
         &self,
         item: &TodoItem,
         busy: impl Fn(&InboxAsker) -> bool,
     ) -> Option<ItemStatus> {
         let working = self.holders(item.id).iter().any(busy);
+        if !working && item.kind == InboxTodoKind::Proposal && item.is_open() && self.queued(item) {
+            return Some(ItemStatus::Queued);
+        }
         item_status(item, working, self.is_interrupted(item.id))
     }
 
@@ -1027,6 +1076,11 @@ impl InboxTodos {
     /// what it held, and a Requested item nobody holds any longer is shown as
     /// interrupted until it is sent again, withdrawn or closed.
     pub(crate) fn session_stopped(&mut self, asker: &InboxAsker, cx: &mut Context<Self>) {
+        if let InboxAsker::Codex { thread_id } = asker
+            && self.codex_queues.remove(thread_id).is_some()
+        {
+            cx.notify();
+        }
         let held = self.held_by(asker);
         if held.is_empty() {
             return;
@@ -1199,9 +1253,15 @@ impl InboxTodos {
         let mut valid_notes: HashMap<u64, Option<String>> = HashMap::new();
         let chosen: Vec<(u64, TodoChoice)> = chosen
             .into_iter()
-            .filter(|(todo_id, _)| {
+            .filter(|(todo_id, choice)| {
                 match validate_todo_text("note", notes.get(todo_id).map(String::as_str)) {
                     Ok(note) => {
+                        let retry = *choice == TodoChoice::Go && self.delivered.get(todo_id)
+                            .is_some_and(|(sent, _)| *sent == note);
+                        if !retry && self.item(*todo_id).is_some_and(|item| self.queued(item)) {
+                            errors.push(format!("#{todo_id} is already queued in Codex"));
+                            return false;
+                        }
                         valid_notes.insert(*todo_id, note);
                         true
                     }
@@ -1288,14 +1348,16 @@ impl InboxTodos {
             let body = with_from_line("Task Overview", &todo_request_message(&entries));
             match deliver(asker, &body, cx) {
                 Ok(()) => {
-                    // A session works on its latest Go; what it held before
-                    // stays Requested without being shown as worked on.
-                    for todo_id in self.held_by(asker) {
-                        self.release(todo_id, asker);
-                    }
-                    for todo_id in ids {
-                        self.holders.entry(*todo_id).or_default().push(asker.clone());
-                        self.interrupted.remove(todo_id);
+                    // Codex can still be busy with an earlier turn. Only its
+                    // actual userMessage event transfers ownership of the work.
+                    if matches!(asker, InboxAsker::ClaudeSession { .. }) {
+                        for todo_id in self.held_by(asker) {
+                            self.release(todo_id, asker);
+                        }
+                        for todo_id in ids {
+                            self.holders.entry(*todo_id).or_default().push(asker.clone());
+                            self.interrupted.remove(todo_id);
+                        }
                     }
                     for todo_id in ids {
                         let note = note_for(*todo_id);
@@ -1446,6 +1508,7 @@ pub(crate) struct AssigneeRow {
 pub(crate) enum ItemStatus {
     Assigned,
     Requested,
+    Queued,
     Working,
     Interrupted,
 }
@@ -1455,6 +1518,7 @@ impl ItemStatus {
         match self {
             ItemStatus::Assigned => "Assigned",
             ItemStatus::Requested => "Requested",
+            ItemStatus::Queued => "Queued",
             ItemStatus::Working => "Working",
             ItemStatus::Interrupted => "Interrupted",
         }
@@ -1499,6 +1563,7 @@ enum TodoGroup {
     Pick,
     Unlinked,
     YouDo,
+    Queued,
     Working,
     Upcoming,
     CompletedSteps,
@@ -1513,6 +1578,7 @@ impl TodoGroup {
             Self::Pick => (None, "Pick", "Go to have the agent do it, Skip to drop it".into()),
             Self::Unlinked => (None, "Other proposals", "No Plan link".into()),
             Self::YouDo => (None, "You do", "Done when finished".into()),
+            Self::Queued => (None, "Queued", "Waiting for Codex to start".into()),
             Self::Working => (Some("todo-working-toggle"), "Working", "With an agent".into()),
             Self::Upcoming => (Some("todo-upcoming-toggle"), "Upcoming", "Later Plan steps".into()),
             Self::CompletedSteps => (Some("todo-completed-toggle"), "Completed steps", "Open proposals".into()),
@@ -1603,6 +1669,9 @@ impl InboxTodoView {
         if item.aside {
             return TodoGroup::OffTask;
         }
+        if status == Some(ItemStatus::Queued) {
+            return TodoGroup::Queued;
+        }
         if item.is_stale(now) {
             return TodoGroup::Stale;
         }
@@ -1625,7 +1694,7 @@ impl InboxTodoView {
 
     fn compact_by_default(&self, id: u64, group: TodoGroup, status: Option<ItemStatus>) -> bool {
         match group {
-            TodoGroup::Unlinked => true,
+            TodoGroup::Unlinked | TodoGroup::Queued => true,
             TodoGroup::OffTask => {
                 status != Some(ItemStatus::Working)
                     && self.plan_links.positions.by_item.get(&id) != Some(&PlanPosition::Current)
@@ -2115,6 +2184,7 @@ impl InboxTodoView {
         let aside = item.aside;
         let choices: &[TodoChoice] = match item.kind {
             InboxTodoKind::UserTask => &[TodoChoice::Done],
+            InboxTodoKind::Proposal if choice.is_none() && self.todos.read(cx).queued(item) => &[],
             InboxTodoKind::Proposal => &[TodoChoice::Go, TodoChoice::Skip],
         };
         let buttons = choices.iter().map(|option| {
@@ -2210,7 +2280,7 @@ impl InboxTodoView {
                     .when_some(status, |row, status| {
                         let color = match status {
                             ItemStatus::Working => colors.text_accent,
-                            ItemStatus::Interrupted => status_colors.warning,
+                            ItemStatus::Queued | ItemStatus::Interrupted => status_colors.warning,
                             ItemStatus::Assigned | ItemStatus::Requested => colors.text_muted,
                         };
                         row.child(div().text_xs().text_color(color).child(status.label()))
@@ -3253,6 +3323,66 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_busy_codex_works_only_on_go_items_that_reached_its_turn(cx: &mut TestAppContext) {
+        let todos = store(cx);
+        let mut next_id = 1;
+        let task = Uuid::new_v4();
+        let thread_id = Uuid::new_v4();
+        let codex = InboxAsker::Codex { thread_id };
+        let [first, second] = todos.update(cx, |todos, cx| {
+            ["Current", "Queued"].map(|title| {
+                let id = todos.add(draft(InboxTodoKind::Proposal, title, Some(task)), &mut next_id, cx)
+                    .expect("add");
+                let mut target = assignee("s1", None);
+                target.asker = codex.clone();
+                todos.assign(id, target, cx).expect("assign");
+                id
+            })
+        });
+        send_go(&todos, &[first], cx);
+        todos.update(cx, |todos, cx| {
+            assert!(todos.working_for(task, &codex).is_empty());
+            let current = crate::codex_native::TodoActivity {
+                working: [first].into(),
+                ..Default::default()
+            };
+            todos.sync_codex(thread_id, &current, cx);
+            assert_eq!(todos.working_for(task, &codex), [first]);
+        });
+        send_go(&todos, &[second], cx);
+        todos.update(cx, |todos, cx| {
+            let mut activity = crate::codex_native::TodoActivity {
+                working: [first].into(),
+                queued: [second].into(),
+            };
+            todos.sync_codex(thread_id, &activity, cx);
+            assert_eq!(todos.working_for(task, &codex), [first]);
+            assert_eq!(todos.status(todos.item(second).expect("queued"), |_| true), Some(ItemStatus::Queued));
+            todos.set_choice(second, Some(TodoChoice::Go), cx);
+            let sent = Cell::new(false);
+            assert!(todos.send(&[second], &HashMap::new(), &[], |_, _, _| {
+                sent.set(true);
+                Ok(())
+            }, cx).is_err());
+            assert!(!sent.get());
+            assert!(todos.withdraw(second, cx).is_err());
+            todos.set_choice(second, Some(TodoChoice::Skip), cx);
+            assert!(todos.send(&[second], &HashMap::new(), &[], |_, _, _| Ok(()), cx).is_err());
+            todos.set_choice(second, None, cx);
+            activity.working.clear();
+            todos.sync_codex(thread_id, &activity, cx);
+            assert!(todos.working_for(task, &codex).is_empty());
+            assert_eq!(todos.status(todos.item(second).expect("queued"), |_| false), Some(ItemStatus::Queued));
+            activity.queued.clear();
+            activity.working.insert(second);
+            todos.sync_codex(thread_id, &activity, cx);
+            assert_eq!(todos.working_for(task, &codex), [second]);
+            todos.sync_codex(thread_id, &Default::default(), cx);
+            assert!(todos.working_for(task, &codex).is_empty());
+        });
+    }
+
+    #[gpui::test]
     fn working_items_belong_to_one_task_and_holder(cx: &mut TestAppContext) {
         let todos = store(cx);
         let mut next_id = 1;
@@ -4052,6 +4182,51 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.debug_bounds("todo-text-1-Title").is_some());
         assert!(todos.read_with(cx, |todos, _| todos.choice(proposal).is_none()));
+    }
+
+    #[gpui::test]
+    async fn queued_codex_go_stays_visible_until_its_turn_starts(cx: &mut TestAppContext) {
+        let (todos, proposal, _, view, cx) = scoped_view(cx);
+        let thread_id = Uuid::new_v4();
+        let asker = InboxAsker::Codex { thread_id };
+        todos.update(cx, |todos, cx| {
+            todos.unassign(proposal, &claude("s1"), cx).expect("unassign");
+            let mut target = assignee("s1", None);
+            target.asker = asker.clone();
+            todos.assign(proposal, target, cx).expect("assign");
+        });
+        let row = super::AssigneeRow {
+            asker,
+            label: "Codex".into(),
+            icon: None,
+            state_color: None,
+            state_label: "running",
+            restoring: false,
+            error: None,
+            status: "Running",
+            busy: true,
+        };
+        view.update(cx, |view, cx| {
+            view.set_assignees(HashMap::from([(proposal, vec![row])]), HashMap::new(), cx);
+        });
+        send_go(&todos, &[proposal], cx);
+        let mut activity = crate::codex_native::TodoActivity {
+            queued: [proposal].into(),
+            ..Default::default()
+        };
+        todos.update(cx, |todos, cx| todos.sync_codex(thread_id, &activity, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("todo-working-toggle").is_none());
+        assert!(cx.debug_bounds("todo-compact-1").is_some());
+        click_todo_control(cx, "todo-card-fold-1");
+        assert!(cx.debug_bounds("todo-text-1-Title").is_some());
+
+        activity.queued.clear();
+        activity.working.insert(proposal);
+        todos.update(cx, |todos, cx| todos.sync_codex(thread_id, &activity, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("todo-working-toggle").is_some());
+        assert!(cx.debug_bounds("todo-compact-1").is_none());
     }
 
     #[gpui::test]

@@ -40,6 +40,10 @@ use crate::{
 pub(crate) enum ArenaEvent {
     CodexLimits(crate::codex_native::Limits),
     CodexSessionChanged,
+    CodexTodos {
+        thread_id: uuid::Uuid,
+        activity: crate::codex_native::TodoActivity,
+    },
     CodexStopped {
         thread_id: uuid::Uuid,
         persisted: bool,
@@ -431,6 +435,7 @@ impl Arena {
                 });
                 cx.spawn_in(window, async move |arena, cx| {
                     let mut last = None;
+                    let mut answer_timer = None;
                     while let Ok(event) = events.recv().await {
                         arena.update_in(cx, |arena, window, cx| {
                             if !arena
@@ -446,7 +451,22 @@ impl Arena {
                                     cx.emit(ArenaEvent::CodexLimits(limits))
                                 }
                                 crate::codex_native::Event::State(state) => {
+                                    if state.answered_at != answer_timer.as_ref().map(|(at, _)| *at) {
+                                        answer_timer = state.answered_at.map(|at| {
+                                            let delay = crate::codex_native::TURN_END_WARNING.saturating_sub(at.elapsed());
+                                            let timer = cx.background_executor().timer(delay);
+                                            let task = cx.spawn(async move |arena, cx| {
+                                                timer.await;
+                                                arena.update(cx, |_, cx| cx.emit(ArenaEvent::ActiveItemChanged)).log_err();
+                                            });
+                                            (at, task)
+                                        });
+                                    }
                                     if let Some(id) = state.loaded_thread() {
+                                        cx.emit(ArenaEvent::CodexTodos {
+                                            thread_id: id,
+                                            activity: state.todos,
+                                        });
                                         if let Some((thread_id, persisted)) = last
                                             && thread_id != id
                                         {

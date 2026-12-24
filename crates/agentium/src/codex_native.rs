@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     os::unix::fs::PermissionsExt as _,
     path::Path,
     process::Stdio,
@@ -203,7 +204,9 @@ impl Tab {
     }
 
     pub fn submit(&self, text: &str, thread: Uuid) -> Result<()> {
-        let request = self.state().submission(text, false)?;
+        let state = self.state();
+        state.check_go(text)?;
+        let request = state.submission(text, false)?;
         ensure!(
             request.thread == thread,
             "The assigned Codex conversation changed"
@@ -247,6 +250,115 @@ pub(crate) struct State {
     pub status: Option<TitleState>,
     turn_id: Option<String>,
     pub source: Option<Arc<crate::task_coordinator::Source>>,
+    pub todos: TodoActivity,
+    queue_synced: bool,
+    pub answered_at: Option<Instant>,
+}
+
+pub(crate) const TURN_END_WARNING: Duration = Duration::from_secs(30);
+
+#[derive(Default, Clone, Debug, PartialEq)]
+pub(crate) struct TodoActivity {
+    pub queued: BTreeSet<u64>,
+    pub working: BTreeSet<u64>,
+}
+
+fn go_ids(text: &str) -> impl Iterator<Item = u64> + '_ {
+    let mut lines = text.lines();
+    let overview = lines.next() == Some("[from: Task Overview]")
+        && lines.next() == Some(crate::inbox_todo_view::TODO_REQUEST_HEADER);
+    lines.filter_map(move |line| {
+        if !overview {
+            return None;
+        }
+        line.strip_prefix("Go: #")?.split_once(' ')?.0.parse().ok()
+    })
+}
+
+struct QueueRead {
+    thread: Uuid,
+    id: String,
+    todos: BTreeSet<u64>,
+    cursors: BTreeSet<String>,
+    refresh: bool,
+}
+
+impl QueueRead {
+    fn new(thread: Uuid) -> Self {
+        Self {
+            thread,
+            id: format!("agentium-{}", Uuid::new_v4()),
+            todos: BTreeSet::new(),
+            cursors: BTreeSet::new(),
+            refresh: false,
+        }
+    }
+
+    // A change during pagination invalidates the entire snapshot. Coalesce
+    // notifications without ever replacing a newer queue with stale pages.
+    fn refresh(pending: &mut Option<Self>, thread: Uuid) -> Option<Message> {
+        if let Some(read) = pending {
+            read.refresh = true;
+            return None;
+        }
+        let read = Self::new(thread);
+        let frame = read.request(None);
+        *pending = Some(read);
+        Some(frame)
+    }
+
+    fn receive(
+        mut self,
+        message: &Value,
+        state: &mut State,
+        pending: &mut Option<Self>,
+    ) -> Result<Option<Message>> {
+        let Some(thread) = state.loaded_thread() else {
+            return Ok(None);
+        };
+        if self.refresh || self.thread != thread {
+            return Ok(Self::refresh(pending, thread));
+        }
+        if let Some(cursor) = self.page(rpc_result(message)?)? {
+            self.id = format!("agentium-{}", Uuid::new_v4());
+            let frame = self.request(Some(&cursor));
+            *pending = Some(self);
+            return Ok(Some(frame));
+        }
+        state.todos.queued = self.todos;
+        state.queue_synced = true;
+        Ok(None)
+    }
+
+    fn request(&self, cursor: Option<&str>) -> Message {
+        Message::text(
+            json!({
+                "id": self.id, "method":"thread/queue/list",
+                "params":{"threadId":self.thread,"cursor":cursor,"limit":100}
+            })
+            .to_string(),
+        )
+    }
+
+    fn page(&mut self, result: &Value) -> Result<Option<String>> {
+        for entry in result["data"].as_array().context("Missing Codex queue")? {
+            for part in entry["input"].as_array().into_iter().flatten() {
+                if part["type"] == "text"
+                    && let Some(text) = part["text"].as_str()
+                {
+                    self.todos.extend(go_ids(text));
+                }
+            }
+        }
+        let Some(cursor) = result["nextCursor"].as_str() else {
+            return Ok(None);
+        };
+        ensure!(
+            self.cursors.insert(cursor.to_owned()),
+            "Repeated Codex queue cursor"
+        );
+        Ok(Some(cursor.to_owned()))
+    }
 }
 
 struct Submission {
@@ -259,6 +371,27 @@ struct Submission {
 impl State {
     pub(crate) fn loaded_thread(&self) -> Option<Uuid> {
         self.status.and(self.selected_thread)
+    }
+
+    pub fn finishing(&self, now: Instant) -> bool {
+        self.status == Some(TitleState::Busy)
+            && self
+                .answered_at
+                .is_some_and(|at| now.saturating_duration_since(at) >= TURN_END_WARNING)
+    }
+
+    fn check_go(&self, text: &str) -> Result<()> {
+        for id in go_ids(text) {
+            ensure!(
+                self.queue_synced,
+                "Still checking the Codex queue. Retry Go once it loads."
+            );
+            ensure!(
+                !self.todos.queued.contains(&id),
+                "#{id} is already queued in Codex"
+            );
+        }
+        Ok(())
     }
 
     pub fn ready(&self) -> Result<Uuid> {
@@ -293,7 +426,21 @@ impl State {
 }
 
 impl Submission {
+    fn check_pending(&self, pending: &HashMap<String, Submission>) -> Result<()> {
+        for todo in go_ids(&self.text) {
+            ensure!(
+                !pending
+                    .values()
+                    .any(|other| other.thread == self.thread
+                        && go_ids(&other.text).any(|id| id == todo)),
+                "#{todo} is already being sent to Codex"
+            );
+        }
+        Ok(())
+    }
+
     fn request(&self, state: &State, id: &str) -> Result<Value> {
+        state.check_go(&self.text)?;
         ensure!(
             self.thread == state.ready()?,
             "The Codex conversation switched before delivery"
@@ -368,6 +515,30 @@ impl Tracker {
         Ok(false)
     }
 
+    fn track_queue(
+        &mut self,
+        message: &Value,
+        pending: &mut Option<QueueRead>,
+    ) -> Result<Option<Message>> {
+        let before = self.state.loaded_thread();
+        self.incoming(message)?;
+        let visible = self.previous.as_ref().unwrap_or(&self.state);
+        let Some(thread) = visible.loaded_thread() else {
+            return Ok(None);
+        };
+        let loaded = self.previous.is_none() && before != Some(thread) && !visible.queue_synced;
+        let changed = message["method"] == "thread/queue/changed"
+            && message["params"]["threadId"]
+                .as_str()
+                .and_then(|id| id.parse().ok())
+                == Some(thread);
+        Ok(if loaded || changed {
+            QueueRead::refresh(pending, thread)
+        } else {
+            None
+        })
+    }
+
     fn incoming(&mut self, message: &Value) -> Result<()> {
         if message.get("method").is_none()
             && self.pending.is_some()
@@ -402,6 +573,7 @@ impl Tracker {
             }
             self.state.selected_thread = thread["id"].as_str().and_then(|id| id.parse().ok());
             self.state.persisted = self.resuming;
+            self.state.queue_synced = !self.resuming;
             self.state.model = result["model"].as_str().map(str::to_owned);
             self.state.update_status(&thread["status"]);
             return Ok(());
@@ -448,6 +620,8 @@ impl State {
                 }
                 self.persisted = true;
                 self.turn_id = Some(id.to_owned());
+                self.answered_at = None;
+                self.todos.working.clear();
                 self.source = Some(Arc::new(crate::task_coordinator::Source {
                     turn: id.to_owned(),
                     request: String::new(),
@@ -460,8 +634,12 @@ impl State {
                 {
                     let source = Arc::make_mut(source);
                     if role == "user" {
+                        self.answered_at = None;
+                        self.todos.working.extend(go_ids(&text));
                         source.request = text;
                     } else {
+                        self.answered_at =
+                            (params["item"]["phase"] == "final_answer").then(Instant::now);
                         source.response = text;
                     }
                 }
@@ -471,6 +649,8 @@ impl State {
                     && self.turn_id.as_deref() == params["turn"]["id"].as_str() =>
             {
                 self.turn_id = None;
+                self.answered_at = None;
+                self.todos.working.clear();
                 self.status = Some(TitleState::Idle);
             }
             _ => {}
@@ -489,11 +669,18 @@ impl State {
                 Some(TitleState::ActionRequired)
             }
             Some("active") => Some(TitleState::Busy),
-            Some("idle") => Some(TitleState::Idle),
+            Some("idle") => {
+                self.answered_at = None;
+                self.todos.working.clear();
+                Some(TitleState::Idle)
+            }
             // A revert unloads and reloads the same thread without a new resume.
             // Keep matching its notifications, but do not allow delivery until it reloads.
             Some("notLoaded" | "systemError") => {
                 self.turn_id = None;
+                self.answered_at = None;
+                self.todos = TodoActivity::default();
+                self.queue_synced = false;
                 self.source = None;
                 None
             }
@@ -519,7 +706,8 @@ async fn relay(
         profile,
         ..Tracker::default()
     };
-    let mut pending = HashMap::default();
+    let mut pending: HashMap<String, Submission> = HashMap::default();
+    let mut queue_read = None;
     let mut profile_checks: HashMap<String, Value> = HashMap::default();
     loop {
         futures::select_biased! {
@@ -560,16 +748,40 @@ async fn relay(
                     }
                     if message.get("method").is_none()
                         && let Some(id) = message["id"].as_str()
-                        && let Some(receipt) = pending.remove(id)
+                        && let Some(request) = pending.remove(id)
                     {
                         let result = rpc_result(&message).map(|_| ());
-                        acknowledge(receipt, result, events)?;
+                        let visible = tracker.previous.as_mut().unwrap_or(&mut tracker.state);
+                        if result.is_ok() && visible.loaded_thread() == Some(request.thread)
+                            && go_ids(&request.text).next().is_some()
+                        {
+                            visible.todos.queued.extend(go_ids(&request.text));
+                            if let Some(frame) = QueueRead::refresh(&mut queue_read, request.thread) {
+                                upstream.send(frame).await?;
+                            }
+                            publish(state, &tracker.state, events)?;
+                        }
+                        acknowledge(request.receipt, result, events)?;
+                        continue;
+                    }
+                    if message.get("method").is_none()
+                        && queue_read.as_ref().is_some_and(|read| Some(read.id.as_str()) == message["id"].as_str())
+                        && let Some(read) = queue_read.take()
+                    {
+                        let visible = tracker.previous.as_mut().unwrap_or(&mut tracker.state);
+                        match read.receive(&message, visible, &mut queue_read) {
+                            Ok(Some(frame)) => upstream.send(frame).await?,
+                            Ok(None) => publish(state, &tracker.state, events)?,
+                            Err(error) => events.try_send(Event::Error(format!("Could not check the Codex queue: {error:#}")))?,
+                        }
                         continue;
                     }
                     if message["method"] == "account/rateLimits/updated" && let Some(limits) = Limits::parse(&message["params"]) {
                         events.try_send(Event::Limits(limits))?;
                     }
-                    tracker.incoming(&message)?;
+                    if let Some(frame) = tracker.track_queue(&message, &mut queue_read)? {
+                        upstream.send(frame).await?;
+                    }
                     publish(state, &tracker.state, events)?;
                 }
                 tui.send(frame).await?;
@@ -577,9 +789,11 @@ async fn relay(
             request = mailbox.recv().fuse() => {
                 let Ok(request) = request else { break };
                 let id = format!("agentium-{}", Uuid::new_v4());
-                match request.request(&tracker.state, &id) {
+                let message = request.check_pending(&pending)
+                    .and_then(|()| request.request(&tracker.state, &id));
+                match message {
                     Ok(message) => {
-                        pending.insert(id,request.receipt);
+                        pending.insert(id, request);
                         upstream.send(Message::text(message.to_string())).await?;
                     }
                     Err(error) => acknowledge(request.receipt, Err(error), events)?,
@@ -1057,6 +1271,128 @@ mod tests {
         assert_eq!(tracker.state.status, Some(TitleState::ActionRequired));
         tracker.incoming(&event("turn/completed", "current"))?;
         assert_eq!(tracker.state.status, Some(TitleState::Idle));
+        Ok(())
+    }
+
+    #[test]
+    fn a_go_is_protected_before_acknowledgement_and_on_same_thread_resume() -> Result<()> {
+        let thread = Uuid::new_v4();
+        let mut tracker = Tracker::default();
+        open(&mut tracker, "thread/start", thread)?;
+        let first = "[from: Task Overview]\nTo do\nGo: #1 One";
+        let send = tracker.state.submission(first, false)?;
+        let pending = HashMap::from_iter([("id".into(), send)]);
+        let duplicate = tracker.state.submission(first, false)?;
+        assert!(duplicate.check_pending(&pending).is_err());
+        tracker
+            .state
+            .submission("[from: Task Overview]\nTo do\nGo: #10 Ten", false)?
+            .check_pending(&pending)?;
+        tracker.outgoing(
+            &mut json!({"method":"thread/resume","id":13,"params":{"threadId":thread}}),
+        )?;
+        let mut queue = None;
+        let resumed = json!({"id":13,"result":{"thread":{"id":thread,"status":{"type":"idle"}}}});
+        assert!(tracker.track_queue(&resumed, &mut queue)?.is_some());
+        assert!(duplicate.request(&tracker.state, "id2").is_err());
+        let other = json!({"method":"thread/queue/changed","params":{"threadId":Uuid::new_v4()}});
+        tracker.track_queue(&other, &mut queue)?;
+        assert!(!queue.as_ref().context("restore")?.refresh);
+        Ok(())
+    }
+
+    #[test]
+    fn restore_checks_all_queue_pages_and_discards_an_outdated_read() -> Result<()> {
+        let thread = Uuid::new_v4();
+        let mut tracker = Tracker::default();
+        open(&mut tracker, "thread/resume", thread)?;
+        let first = "[from: Task Overview]\nTo do\nGo: #1 First";
+        let second = "[from: Task Overview]\nTo do\nGo: #2 Second";
+        let state = &mut tracker.state;
+        assert!(state.check_go(first).is_err());
+        state.check_go("[from: Task Overview]\nAnswer: yes")?;
+        let page = |body: &str, cursor: Option<&str>| {
+            json!({"result":{
+                "data":[{"input":[{"type":"text","text":body}]}],
+                "nextCursor":cursor
+            }})
+        };
+        let mut pending = None;
+        QueueRead::refresh(&mut pending, thread).context("initial read")?;
+        let read = pending.take().context("first page")?;
+        read.receive(&page(first, Some("next")), state, &mut pending)?;
+        assert!(!state.queue_synced);
+        let read = pending.take().context("second page")?;
+        read.receive(&page(second, None), state, &mut pending)?;
+        assert!(state.check_go(first).is_err());
+        assert!(state.check_go(second).is_err());
+        assert_eq!(state.todos.queued, [1, 2].into());
+
+        QueueRead::refresh(&mut pending, thread).context("new read")?;
+        assert!(QueueRead::refresh(&mut pending, thread).is_none());
+        let read = pending.take().context("stale read")?;
+        read.receive(&page(first, None), state, &mut pending)?;
+        assert_eq!(state.todos.queued, [1, 2].into());
+        let read = pending.take().context("retry after change")?;
+        read.receive(&page(second, None), state, &mut pending)?;
+        assert_eq!(state.todos.queued, [2].into());
+        state.check_go(first)?;
+        assert!(pending.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn queued_go_waits_for_its_own_input_even_after_an_interrupt() -> Result<()> {
+        let mut tracker = Tracker::default();
+        let thread = Uuid::new_v4();
+        open(&mut tracker, "thread/start", thread)?;
+        let state = &mut tracker.state;
+        let go = "[from: Task Overview]\nTo do\nGo: #2496 First\n  :: #17\n  Go: #90 note\n\nGo: #1718 Second";
+        let event = |method: &str, turn: &str| {
+            json!({
+                "method":method, "params":{"threadId":thread,"turn":{"id":turn}}
+            })
+        };
+        state.observe_notification(&event("turn/started", "previous"));
+        state.observe_notification(&json!({"method":"item/completed","params":{
+            "threadId":thread,"turnId":"previous",
+            "item":{"type":"agentMessage","text":"Done","phase":"final_answer"}
+        }}));
+        let answered = state.answered_at.context("missing answer timestamp")?;
+        assert!(!state.finishing(answered));
+        assert!(state.finishing(answered + TURN_END_WARNING));
+        let mut queue = QueueRead::new(thread);
+        assert!(
+            queue
+                .page(&json!({"data":[
+                    {"input":[{"type":"text","text":go}]}
+                ]}))?
+                .is_none()
+        );
+        state.todos.queued = queue.todos;
+        assert!(state.check_go(go).is_err());
+        assert!(state.todos.working.is_empty());
+        assert_eq!(state.todos.queued, [1718, 2496].into());
+        state.observe_notification(&event("turn/completed", "previous"));
+        assert!(!state.finishing(answered + TURN_END_WARNING));
+        state.observe_notification(&event("turn/started", "manual"));
+        let user = |turn: &str, text: &str| {
+            json!({"method":"item/completed","params":{
+                "threadId":thread,"turnId":turn,
+                "item":{"type":"userMessage","content":[{"type":"text","text":text}]}
+            }})
+        };
+        state.observe_notification(&user("manual", "#2496 and #1718"));
+        assert!(state.todos.working.is_empty());
+        assert!(state.check_go(go).is_err());
+        state.observe_notification(&event("turn/completed", "manual"));
+        state.observe_notification(&event("turn/started", "next"));
+        state.observe_notification(&user("previous", go));
+        assert!(state.todos.working.is_empty());
+        state.observe_notification(&user("next", go));
+        assert_eq!(state.todos.working, [1718, 2496].into());
+        state.observe_notification(&event("turn/completed", "next"));
+        assert!(state.todos.working.is_empty());
         Ok(())
     }
 

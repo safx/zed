@@ -2102,6 +2102,11 @@ impl AgentiumApp {
                             this.stop_codex_session(*thread_id, *persisted, cx);
                         }
                     }
+                    ArenaEvent::CodexTodos { thread_id, activity } => {
+                        this.inbox_todos.update(cx, |todos, cx| {
+                            todos.sync_codex(*thread_id, activity, cx);
+                        });
+                    }
                     ArenaEvent::CodexSessionChanged => {
                         this.save_pr_session_mapping(arena.entity_id(), cx)
                     }
@@ -6924,9 +6929,11 @@ impl AgentiumApp {
     ) {
         let this = cx.entity();
         self.badge_menu.take();
-        let withdrawable = self.inbox_todos.read(cx).item(todo_id).is_some_and(|item| {
+        let todos = self.inbox_todos.read(cx);
+        let withdrawable = todos.item(todo_id).is_some_and(|item| {
             item.kind == InboxTodoKind::Proposal
                 && item.state == TodoState::Requested
+                && !todos.queued(item)
         });
         let context_menu = ContextMenu::build(window, cx, |menu, window, _| {
             let menu = if withdrawable {
@@ -10132,7 +10139,7 @@ impl AgentiumApp {
                 } else {
                     match info.state {
                         Some("sleeping") => "Sleeping",
-                        Some("running") => "Running",
+                        Some("running") => self.running_label(item_id),
                         Some("ready") => "Completed",
                         Some("permission") => "Permission",
                         _ => "Idle",
@@ -10160,6 +10167,16 @@ impl AgentiumApp {
             }
         }
         cards
+    }
+
+    fn running_label(&self, item_id: EntityId) -> &'static str {
+        if self.session_state.native_codex.borrow().get(&item_id)
+            .is_some_and(|tab| tab.state().finishing(Instant::now()))
+        {
+            "Answer shown · waiting for turn to end"
+        } else {
+            "Running"
+        }
     }
 
     fn render_session_card(
@@ -10468,7 +10485,7 @@ impl AgentiumApp {
                             "Awaiting answer"
                         } else {
                             match info.state {
-                                Some("running") => "Running",
+                                Some("running") => self.running_label(tab_id),
                                 Some("ready") => "Completed",
                                 Some("permission") => "Permission",
                                 _ => "Idle",
