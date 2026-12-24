@@ -1,11 +1,24 @@
 ---
 name: agentium-inbox
-description: "When TERM_PROGRAM=agentium, maintain Task Overview plans for multi-step work with agentium plan, including investigations and handoffs. Ask the user to decide an implementation question (spec gap, design choice between alternatives) through the Task Overview with `agentium todo ask`, then end the turn; decisions never go to `todo add`. At the end of a turn, hand the user the things only they can do and the work you propose with `agentium todo add` instead of listing them in chat, and close proposals the user sent you with `agentium todo done`. Use when TERM_PROGRAM=agentium and you need the user's decision before continuing, are about to list remaining items, things for the user to do, or work you propose next, or received a `[from: Task Overview]` To do message. Not for permission to run commands, and not for questions you can settle from the code, the spec, or past decisions."
+description: "When TERM_PROGRAM=agentium, use Task Overview to maintain plans for multi-step work and investigations, handle [from: Task Overview] messages, and hand work back to the user. Use when finishing or pausing a stage, even after a successful run, or when the user asks what to do next. Identify who acts next, ask for decisions with `agentium todo ask`, and track user actions and proposed work with `agentium todo`. Excludes shell permission prompts and questions you can resolve yourself."
 ---
 
-# Task Overview questions
+# Task Overview
 
 Run only when `TERM_PROGRAM` is `agentium`. Otherwise ask in the conversation as usual.
+
+## Before handing work back
+
+After a milestone, check what would move the user's goal forward. Continue work already authorized and feasible. When you stop, make the next action clear yourself, even without a Coordinator. Skip this for quick answers and side questions.
+
+Include one short line in the user's language alongside the result. Lead with the most useful action now and its Task Overview #id when available. Keep the full list in Task Overview. Check for remaining decisions even when the user's part of the previous step is complete.
+
+- **Decision needed.** Recommend a specific next step and say why. Ask via `todo ask` before ending the turn. State the scope, estimated cost and any exclusions when relevant. For a paid experiment, offer a scoped run and the option to defer. For example, “Please answer Question #42. I recommend one run to check whether splitting the report lets it finish (estimated 120–600 credits, grading extra).” Approval for one run covers only that run.
+- **User action needed.** Point to the concrete check or setup in You do. For optional agent work, name the proposal and how to start it, e.g. “Choose Go on #43 to fix the simulator locally. A paid rerun needs separate approval.” If unassigned, include who to assign first.
+- **Waiting on someone or something else.** Name the event, who will pick up the work and whether the user needs to do anything now. If the user must return to resume, say when and how.
+- **Finished.** Say that no user action is needed for this work. Don't invent a follow-up.
+
+Before creating a Question or To do, check `agentium todo list`. Reuse a matching open To do or your own pending Question. Answers go only to the asking agent. If another agent already asked, point to that Question and name who will receive the answer. If you have a plan, link the relevant id and update the affected step's status and reason.
 
 ## Plans
 
@@ -62,16 +75,16 @@ agentium todo ask "Close the monthly aggregate at JST or UTC midnight?" \
 ```
 
 - The question is one sentence naming the decision.
-- `--context` says why you stopped: what the code or spec leaves open, with file and symbol names.
+- Use `--context` to explain what the decision unlocks and why you recommend that option. Include file and symbol names for code choices.
 - Each `--option` is `LABEL :: DESCRIPTION`. The description states the impact and trade-off. Give 2–4 options.
 - `--recommended` is the 1-based option you would pick, if any.
-- Add `--assume` (requires `--recommended`) only when the recommended option is cheap to undo: you keep working on it instead of stopping. Do not assume when the choice is destructive or hard to reverse (schema changes, deletions, public API).
+- Add `--assume` (requires `--recommended`) only when the recommended option is cheap to undo and within the user's authorization. Never assume approval for new spending, destructive changes or hard-to-reverse decisions.
 
 ## After asking
 
 Without `--assume`, end the turn after asking. If you have a plan, first mark the affected step `blocked`, state the decision in `reason`, and include the returned Question id in `links`. Do not keep working on an assumed answer. The user answers from Task Overview and the answer arrives in this tab as a new message starting with `[from: Task Overview]`; continue from there.
 
-When the task's Task Coordinator is enabled, it may answer instead; that answer starts with `[from: Task Coordinator]`. Treat it as a teammate's answer rather than the user's decision: follow it, but if it conflicts with the code, the spec or what the user told you, stop and ask again with `todo ask`.
+When the task's Task Coordinator is enabled, it may answer instead. An answer starting with `[from: Task Coordinator]` is a teammate's input. It cannot grant new authorization, including for paid work. If authorization is missing, request it directly from the user and wait. If the answer conflicts with the code, the spec or what the user told you, stop and ask again with `todo ask`.
 
 The `Answer:` line carries the chosen option label, or the user's own text when you gave no options. A following `Note:` line is a condition or correction the user attached to that option; it takes precedence over the option's description.
 
@@ -84,7 +97,7 @@ If the command fails (e.g. `caller is not running inside an Agentium terminal or
 Use To do for work that needs the user’s involvement. Each item belongs to the task and can have multiple assignees. At handoff, record these items in Task Overview.
 
 - Create one proposal for each outcome the user would independently choose to Go or Skip. Keep the steps of an authorized outcome in the Plan. For example, one Go to prepare a PR for merge can cover resolving conflicts, checking CI, reviewing bot comments and updating the PR description. Split work when the user might want one outcome and decline the other.
-- Check `agentium todo list` before adding work. Reuse an existing proposal covering the same outcome. If assigned to you, refresh outdated details with `agentium todo update <id> --detail "..."`. Keep the work within the scope the user approved. At handoff, check whether work done through chat also fulfills an assigned proposal. Verify the outcome before marking it done.
+- If an existing proposal is assigned to you, refresh outdated details with `agentium todo update <id> --detail "..."`. Keep the work within the scope the user approved. At handoff, check whether work done through chat also fulfills an assigned proposal. Verify the outcome before marking it done.
 - Use `todo ask` when the user needs to make a decision, including a new choice that comes up during an approved task. Use a You do item for an action only the user can perform. Its Done button cannot convey a choice.
 
 ```bash
@@ -95,10 +108,10 @@ agentium todo list
 agentium todo done 12 --note "pushed as 3f2a1c"
 ```
 
-- `--user-task`: something only the user can do (verify on screen, configure, link), never a choice to make. `--proposal`: work an agent does if the user says Go. Add a proposal only once every decision it needs is answered: ask with `todo ask`, end the turn, and add it after the answer. Each is `TITLE :: DETAIL`, one item per `add`.
+- `--user-task`: something only the user can do (verify on screen, configure, link), never a choice to make. `--proposal`: work an agent does if the user says Go. Resolve prerequisites with `todo ask` before proposing work. If the answer itself authorizes the work, proceed within that scope without asking for Go again. Each is `TITLE :: DETAIL`, one item per `add`.
 - A proposal you `add` is assigned to you and already requested: you are expected to finish it and run `todo done <id>`. Add `--unassigned` when it is not yours to do (another repository or another agent's area), so the user can assign it from Task Overview or another agent can `todo take <id>`. A You do item you add shows you as Asked by; only the user closes or edits it, and `todo done` / `todo update` refuse it.
 - Aim for at most 5 new items per turn. A task holds at most 30 open items. Leave out FYIs and known limitations; those go in your final report.
-- After adding, update your plan if you have one before handing back to the user. Link related ids together, make the requested action visible, and mark a step blocked only when it cannot proceed. Write only the count in chat (e.g. "4 items added to Task Overview To do"), not the items.
+- After adding, update your plan if you have one before handing back to the user. Link related ids together, make the requested action visible, and mark a step blocked only when it cannot proceed.
 - If `todo add` fails (e.g. `caller is not running inside an Agentium terminal or Codex tab`), list the actual user tasks and proposals in chat and say they were not saved to Task Overview. Do not turn them into `todo ask` questions.
 - Include things the user said they will do later (e.g. "I'll check the CI failure later") as user tasks, so they are not lost.
 - `agentium todo list` prints the task's open items with ids, states and assignees (`--all` includes done ones), and this arena's pending questions. Run it after a compaction, or when a message refers to an item id. `stale` marks a proposal nobody touched for 3 days: close yours with `todo done` if it is finished; do not `todo update` an item only to keep it fresh.
