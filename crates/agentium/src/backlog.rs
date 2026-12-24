@@ -2,7 +2,7 @@ use std::str::FromStr as _;
 use std::sync::Arc;
 
 use anyhow::Context as _;
-use backlog_api_core::{API_KEY_HEADER, IntoRequest};
+use backlog_api_core::IntoRequest;
 use backlog_core::{
     IssueKey, ProjectIdOrKey, ProjectKey, RepositoryIdOrName, RepositoryName,
     identifier::{IssueId, PullRequestNumber},
@@ -14,23 +14,18 @@ use futures::AsyncReadExt as _;
 use http_client::{AsyncBody, HttpClient, RedirectPolicy, Url, http};
 use serde::{Deserialize, de::DeserializeOwned};
 
-/// The Keychain item holding the API key, with the space host as its account.
-pub const CREDENTIALS_URL: &str = "agentium-backlog";
+mod oauth;
+pub use oauth::REDIRECT_URI;
+pub(crate) use oauth::{Authorization, Credentials};
 
-#[derive(Clone)]
-pub struct BacklogCredentials {
-    pub space_host: String,
-    pub api_key: String,
-}
+pub(crate) const CREDENTIALS_URL: &str = "agentium-backlog-oauth";
 
-impl BacklogCredentials {
-    pub fn from_keychain_item((space_host, api_key): (String, Vec<u8>)) -> anyhow::Result<Self> {
-        Ok(Self {
-            space_host,
-            api_key: String::from_utf8(api_key)
-                .context("the Backlog API key in the Keychain is not UTF-8")?,
-        })
-    }
+pub(crate) enum CredentialUpdate {
+    Save {
+        bytes: Vec<u8>,
+        reply: futures::channel::oneshot::Sender<anyhow::Result<()>>,
+    },
+    LoginRequired,
 }
 
 /// `example.backlog.jp` from what `agentium backlog login --space` was given.
@@ -41,9 +36,18 @@ pub fn normalize_space_host(input: &str) -> anyhow::Result<String> {
         .unwrap_or(trimmed)
         .trim_end_matches('/')
         .to_ascii_lowercase();
+    let space = host
+        .strip_suffix(".backlog.jp")
+        .or_else(|| host.strip_suffix(".backlog.com"))
+        .context("expected a Backlog space host such as example.backlog.jp")?;
     anyhow::ensure!(
-        !host.contains('/') && (host.ends_with(".backlog.jp") || host.ends_with(".backlog.com")),
-        "{input:?} is not a Backlog space host such as example.backlog.jp"
+        (1..=63).contains(&space.len())
+            && !space.starts_with('-')
+            && !space.ends_with('-')
+            && space
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'),
+        "expected a Backlog space host such as example.backlog.jp"
     );
     Ok(host)
 }
@@ -90,27 +94,66 @@ pub struct BacklogPullRequest {
     pub created_user: Option<BacklogUser>,
 }
 
+struct Session {
+    credentials: Credentials,
+    unsaved: bool,
+    login_required: bool,
+}
+
 #[derive(Clone)]
 pub struct BacklogClient {
     http: Arc<dyn HttpClient>,
-    credentials: BacklogCredentials,
+    space_host: Arc<str>,
+    session: Arc<smol::lock::Mutex<Session>>,
+    updates: smol::channel::Sender<CredentialUpdate>,
 }
 
 impl BacklogClient {
-    pub fn new(http: Arc<dyn HttpClient>, credentials: BacklogCredentials) -> Self {
-        Self { http, credentials }
+    pub(crate) fn new(
+        http: Arc<dyn HttpClient>,
+        space_host: String,
+        credentials: Credentials,
+    ) -> (Self, smol::channel::Receiver<CredentialUpdate>) {
+        let (updates, receiver) = smol::channel::unbounded();
+        let client = Self {
+            http,
+            space_host: space_host.into(),
+            session: Arc::new(smol::lock::Mutex::new(Session {
+                credentials,
+                unsaved: false,
+                login_required: false,
+            })),
+            updates,
+        };
+        (client, receiver)
     }
 
-    pub fn credentials(&self) -> &BacklogCredentials {
-        &self.credentials
+    pub(crate) fn close(&self) {
+        self.updates.close();
     }
 
     pub fn space_host(&self) -> &str {
-        &self.credentials.space_host
+        &self.space_host
     }
 
     pub fn issue_url(&self, issue_key: &str) -> String {
-        format!("https://{}/view/{issue_key}", self.credentials.space_host)
+        format!("https://{}/view/{issue_key}", self.space_host)
+    }
+
+    pub(crate) async fn verify_login(
+        http: &dyn HttpClient,
+        space_host: &str,
+        credentials: &Credentials,
+    ) -> anyhow::Result<BacklogUser> {
+        let request = GetOwnUserParams::new()
+            .to_http_request(&Url::parse(&format!("https://{space_host}"))?)?;
+        let response = send_get(http, request, &credentials.access_token).await?;
+        anyhow::ensure!(
+            response.status().is_success(),
+            "Backlog could not verify the signed-in user (HTTP {})",
+            response.status()
+        );
+        read_response(response).await
     }
 
     pub async fn own_user(&self) -> anyhow::Result<BacklogUser> {
@@ -168,26 +211,94 @@ impl BacklogClient {
     }
 
     async fn get<T: DeserializeOwned>(&self, params: &impl IntoRequest) -> anyhow::Result<T> {
-        let base_url = Url::parse(&format!("https://{}", self.credentials.space_host))?;
-        let (mut parts, body) = params.to_http_request(&base_url)?.into_parts();
-        let mut api_key = http::HeaderValue::from_str(&self.credentials.api_key)
-            .context("the Backlog API key is not a valid header value")?;
-        api_key.set_sensitive(true);
-        parts.headers.insert(API_KEY_HEADER, api_key);
-        // The key rides in a header, which a redirect to another origin would
-        // carry along.
-        parts.extensions.insert(RedirectPolicy::NoFollow);
-        let mut response = self
-            .http
-            .send(http::Request::from_parts(parts, AsyncBody::from(body)))
-            .await?;
-        let mut body = Vec::new();
-        response.body_mut().read_to_end(&mut body).await?;
-        Ok(backlog_api_core::parse_response(
-            response.status().as_u16(),
-            &body,
-        )?)
+        let base_url = Url::parse(&format!("https://{}", self.space_host))?;
+        let request = params.to_http_request(&base_url)?;
+        let token = self.access_token(None).await?;
+        let response = send_get(&*self.http, request.clone(), &token).await?;
+        if response.status() != http::StatusCode::UNAUTHORIZED {
+            return read_response(response).await;
+        }
+        let token = self.access_token(Some(&token)).await?;
+        let response = send_get(&*self.http, request, &token).await?;
+        if response.status() == http::StatusCode::UNAUTHORIZED {
+            let mut session = self.session.lock().await;
+            if session.credentials.access_token == token {
+                self.require_login(&mut session)?;
+            }
+            anyhow::bail!(oauth::LoginRequired);
+        }
+        read_response(response).await
     }
+
+    fn require_login(&self, session: &mut Session) -> anyhow::Result<()> {
+        if !session.login_required {
+            session.login_required = true;
+            self.updates
+                .try_send(CredentialUpdate::LoginRequired)
+                .map_err(|_| anyhow::anyhow!("Backlog session ended"))?;
+        }
+        Ok(())
+    }
+
+    async fn access_token(&self, rejected: Option<&str>) -> anyhow::Result<String> {
+        // A poll can resolve many issues concurrently. Only refresh the token that failed,
+        // and keep the lock through the Keychain write because Backlog rotates refresh tokens.
+        let mut session = self.session.lock().await;
+        anyhow::ensure!(!self.updates.is_closed(), "Backlog session ended");
+        anyhow::ensure!(!session.login_required, oauth::LoginRequired);
+        if session.credentials.expires_soon() || rejected == Some(&session.credentials.access_token)
+        {
+            if let Err(error) = session
+                .credentials
+                .refresh(&*self.http, self.space_host())
+                .await
+            {
+                if error.is::<oauth::LoginRequired>() {
+                    self.require_login(&mut session)?;
+                }
+                return Err(error);
+            }
+            session.unsaved = true;
+        }
+        if session.unsaved {
+            let (reply, saved) = futures::channel::oneshot::channel();
+            self.updates
+                .try_send(CredentialUpdate::Save {
+                    bytes: serde_json::to_vec(&session.credentials)?,
+                    reply,
+                })
+                .map_err(|_| anyhow::anyhow!("Backlog session ended"))?;
+            saved.await??;
+            session.unsaved = false;
+        }
+        Ok(session.credentials.access_token.clone())
+    }
+}
+
+async fn send_get(
+    http: &dyn HttpClient,
+    mut request: http::Request<Vec<u8>>,
+    token: &str,
+) -> anyhow::Result<http::Response<AsyncBody>> {
+    let mut authorization = http::HeaderValue::from_str(&format!("Bearer {token}"))
+        .context("invalid Backlog access token")?;
+    authorization.set_sensitive(true);
+    request
+        .headers_mut()
+        .insert(http::header::AUTHORIZATION, authorization);
+    request.extensions_mut().insert(RedirectPolicy::NoFollow);
+    http.send(request.map(AsyncBody::from)).await
+}
+
+async fn read_response<T: DeserializeOwned>(
+    mut response: http::Response<AsyncBody>,
+) -> anyhow::Result<T> {
+    let mut body = Vec::new();
+    response.body_mut().read_to_end(&mut body).await?;
+    Ok(backlog_api_core::parse_response(
+        response.status().as_u16(),
+        &body,
+    )?)
 }
 
 // Built as keys and names rather than through `FromStr` on the `IdOrKey`
@@ -206,10 +317,25 @@ mod tests {
     use http_client::{FakeHttpClient, Response};
     use std::sync::Mutex;
 
+    const HOST: &str = "example.backlog.jp";
+
+    fn credentials(expires_at: i64) -> Credentials {
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "client_id": "id", "client_secret": "secret", "access_token": "access",
+            "refresh_token": "refresh", "expires_at": expires_at
+        }))
+        .expect("serialize test credentials");
+        Credentials::decode(&bytes).expect("valid credentials")
+    }
+
     fn client_answering(
         status: u16,
         body: &'static str,
-    ) -> (BacklogClient, Arc<Mutex<Vec<http::Request<AsyncBody>>>>) {
+    ) -> (
+        BacklogClient,
+        Arc<Mutex<Vec<http::Request<AsyncBody>>>>,
+        smol::channel::Receiver<CredentialUpdate>,
+    ) {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let http = FakeHttpClient::create({
             let requests = requests.clone();
@@ -222,19 +348,23 @@ mod tests {
                 }
             }
         });
-        let client = BacklogClient::new(
-            http,
-            BacklogCredentials {
-                space_host: "example.backlog.jp".to_string(),
-                api_key: "secret".to_string(),
-            },
-        );
-        (client, requests)
+        let (client, updates) = BacklogClient::new(http, HOST.into(), credentials(i64::MAX));
+        (client, requests, updates)
     }
 
     #[test]
-    fn pull_requests_are_filtered_by_issue_with_the_key_in_a_header() {
-        let (client, requests) = client_answering(
+    fn logout_also_stops_background_clients() {
+        let (client, requests, updates) = client_answering(200, r#"{"id":1}"#);
+        let background = client.clone();
+        client.close();
+        assert!(updates.is_closed());
+        assert!(smol::block_on(background.own_user()).is_err());
+        assert!(requests.lock().expect("lock").is_empty());
+    }
+
+    #[test]
+    fn pull_requests_are_filtered_by_issue_with_a_bearer_token() {
+        let (client, requests, _updates) = client_answering(
             200,
             r#"[{"number":7,"summary":"Fix","base":"main","branch":"PROJ-1/fix",
                  "status":{"id":1,"name":"Open"},"createdUser":{"id":3,"name":"Ann"}}]"#,
@@ -258,12 +388,185 @@ mod tests {
         assert!(query.contains(&("issueId[]".to_string(), "43".to_string())));
         assert!(query.contains(&("count".to_string(), "100".to_string())));
         assert!(query.iter().all(|(name, _)| name != "apiKey"));
-        assert_eq!(requests[0].headers()[API_KEY_HEADER], "secret");
+        assert!(
+            !requests[0]
+                .headers()
+                .contains_key(backlog_api_core::API_KEY_HEADER)
+        );
+        let authorization = &requests[0].headers()[http::header::AUTHORIZATION];
+        assert_eq!(authorization, "Bearer access");
+        assert!(authorization.is_sensitive());
+        assert_eq!(
+            requests[0].extensions().get::<RedirectPolicy>(),
+            Some(&RedirectPolicy::NoFollow)
+        );
+    }
+
+    const RENEWED: &[u8] = br#"{"access_token":"new","token_type":"Bearer","refresh_token":"rotated","expires_in":3600}"#;
+
+    #[test]
+    fn concurrent_expiry_or_unauthorized_refreshes_once_and_persists_rotation() -> anyhow::Result<()>
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for (expires_at, initial_gets) in [(0, 0), (i64::MAX, 2)] {
+            let old_gets = Arc::new(AtomicUsize::new(0));
+            let refreshes = Arc::new(AtomicUsize::new(0));
+            let http = FakeHttpClient::create({
+                let old_gets = old_gets.clone();
+                let refreshes = refreshes.clone();
+                move |mut request| {
+                    let old_gets = old_gets.clone();
+                    let refreshes = refreshes.clone();
+                    async move {
+                        if request.method() == http::Method::POST {
+                            assert_eq!(refreshes.fetch_add(1, Ordering::SeqCst), 0);
+                            assert_eq!(
+                                request.uri(),
+                                "https://example.backlog.jp/api/v2/oauth2/token"
+                            );
+                            let mut body = String::new();
+                            request.body_mut().read_to_string(&mut body).await?;
+                            assert_eq!(
+                                body,
+                                "client_id=id&client_secret=secret&grant_type=refresh_token&refresh_token=refresh"
+                            );
+                            return Ok(Response::new(AsyncBody::from(RENEWED.to_vec())));
+                        }
+                        let authorization = &request.headers()[http::header::AUTHORIZATION];
+                        if authorization == "Bearer access" {
+                            old_gets.fetch_add(1, Ordering::SeqCst);
+                            smol::future::yield_now().await;
+                            return Ok(Response::builder()
+                                .status(401)
+                                .body(AsyncBody::default())?);
+                        }
+                        assert_eq!(authorization, "Bearer new");
+                        Ok(Response::new(AsyncBody::from(br#"{"id":7}"#.to_vec())))
+                    }
+                }
+            });
+            let (client, updates) = BacklogClient::new(http, HOST.into(), credentials(expires_at));
+            let other = client.clone();
+            let save = async {
+                let CredentialUpdate::Save { bytes, reply } = updates.recv().await? else {
+                    anyhow::bail!("expected a Keychain write")
+                };
+                let restored: serde_json::Value = serde_json::from_slice(&bytes)?;
+                assert_eq!(restored["refresh_token"], "rotated");
+                assert_eq!(restored["access_token"], "new");
+                assert!(reply.send(Ok(())).is_ok());
+                anyhow::Ok(())
+            };
+            smol::block_on(async {
+                let (first, second, ()) =
+                    futures::try_join!(client.own_user(), other.own_user(), save)?;
+                assert_eq!((first.id, second.id), (7, 7));
+                anyhow::Ok(())
+            })?;
+            assert_eq!(old_gets.load(Ordering::SeqCst), initial_gets);
+            assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+            assert!(updates.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_keychain_write_retries_with_the_rotated_credentials() -> anyhow::Result<()> {
+        let http = FakeHttpClient::create(|request| async move {
+            if request.method() == http::Method::POST {
+                Ok(Response::new(AsyncBody::from(RENEWED.to_vec())))
+            } else {
+                Ok(Response::new(AsyncBody::from(br#"{"id":1}"#.to_vec())))
+            }
+        });
+        let (client, updates) = BacklogClient::new(http, HOST.into(), credentials(0));
+        smol::block_on(async {
+            let save = async {
+                let mut first = None;
+                for result in [Err(anyhow::anyhow!("Keychain locked")), Ok(())] {
+                    let CredentialUpdate::Save { bytes, reply } = updates.recv().await? else {
+                        anyhow::bail!("expected a Keychain write")
+                    };
+                    if let Some(first) = first.replace(bytes.clone()) {
+                        assert_eq!(first, bytes);
+                    }
+                    assert!(reply.send(result).is_ok());
+                }
+                anyhow::Ok(())
+            };
+            let fetch = async {
+                assert!(client.own_user().await.is_err());
+                assert_eq!(client.own_user().await?.id, 1);
+                anyhow::Ok(())
+            };
+            futures::try_join!(fetch, save)?;
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn rejected_refresh_requests_sign_in_once_and_does_not_expose_the_error_body() {
+        for status in [400, 401, 500] {
+            let http = FakeHttpClient::create(move |request| async move {
+                assert_eq!(request.method(), http::Method::POST);
+                Ok(Response::builder()
+                    .status(status)
+                    .body(AsyncBody::from(b"private details".to_vec()))?)
+            });
+            let (client, updates) = BacklogClient::new(http, HOST.into(), credentials(0));
+            for _ in 0..2 {
+                let error = smol::block_on(client.own_user()).expect_err("rejected");
+                assert!(!format!("{error:#}").contains("private details"));
+                assert_eq!(error.is::<oauth::LoginRequired>(), status != 500);
+            }
+            if status != 500 {
+                assert!(matches!(
+                    updates.try_recv(),
+                    Ok(CredentialUpdate::LoginRequired)
+                ));
+            }
+            assert!(updates.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_second_unauthorized_stops_retrying_but_forbidden_does_not_refresh() -> anyhow::Result<()> {
+        let (client, requests, _updates) = client_answering(403, "");
+        assert!(smol::block_on(client.own_user()).is_err());
+        assert_eq!(requests.lock().expect("lock").len(), 1);
+
+        let http = FakeHttpClient::create(move |request| async move {
+            if request.method() == http::Method::POST {
+                Ok(Response::new(AsyncBody::from(RENEWED.to_vec())))
+            } else {
+                Ok(Response::builder().status(401).body(AsyncBody::default())?)
+            }
+        });
+        let (client, updates) = BacklogClient::new(http, HOST.into(), credentials(i64::MAX));
+        let save = async {
+            let CredentialUpdate::Save { reply, .. } = updates.recv().await? else {
+                anyhow::bail!("expected a Keychain write")
+            };
+            assert!(reply.send(Ok(())).is_ok());
+            anyhow::Ok(())
+        };
+        let (result, saved) = smol::block_on(async { futures::join!(client.own_user(), save) });
+        saved?;
+        assert!(
+            result
+                .expect_err("rejected twice")
+                .is::<oauth::LoginRequired>()
+        );
+        assert!(matches!(
+            updates.try_recv(),
+            Ok(CredentialUpdate::LoginRequired)
+        ));
+        Ok(())
     }
 
     #[test]
     fn a_missing_issue_is_told_apart_from_a_failed_lookup() {
-        let (client, _) = client_answering(
+        let (client, _, _updates) = client_answering(
             404,
             r#"{"errors":[{"message":"No such issue.","code":6,"moreInfo":""}]}"#,
         );
@@ -272,7 +575,7 @@ mod tests {
             Err(IssueLookupError::NoSuchIssue(_))
         ));
 
-        let (client, _) = client_answering(500, "");
+        let (client, _, _updates) = client_answering(500, "");
         assert!(matches!(
             smol::block_on(client.issue("PROJ-9")),
             Err(IssueLookupError::Other(_))
@@ -281,7 +584,7 @@ mod tests {
 
     #[test]
     fn a_key_backlog_cannot_have_is_missing_without_asking() {
-        let (client, requests) = client_answering(500, "");
+        let (client, requests, _updates) = client_answering(500, "");
         assert!(matches!(
             smol::block_on(client.issue("proj-1")),
             Err(IssueLookupError::NoSuchIssue(_))
@@ -302,5 +605,16 @@ mod tests {
         assert!(normalize_space_host("example.com").is_err());
         assert!(normalize_space_host("http://example.backlog.jp").is_err());
         assert!(normalize_space_host("example.backlog.jp/view").is_err());
+        for bad in [
+            "example.net?x.backlog.jp",
+            "other.net#.backlog.jp",
+            "a@b.backlog.com",
+            "foo.backlog.jp:80",
+            "x.y.backlog.com",
+            ".backlog.jp",
+            "foo\\bar.backlog.jp",
+        ] {
+            assert!(normalize_space_host(bad).is_err());
+        }
     }
 }

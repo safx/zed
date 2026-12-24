@@ -1445,15 +1445,18 @@ pub struct AgentiumApp {
     pr_ref_cache: HashMap<String, PrInfo>,
     _pr_ref_cache_write_task: Option<Task<()>>,
     github_viewer: Option<String>,
-    // Space host -> id of the user the Backlog API key belongs to there.
+    // Space host -> id of the signed-in Backlog user.
     backlog_viewer_ids: HashMap<String, u64>,
     board: board::Board,
     _board_write_task: Option<Task<()>>,
     // Set from the Keychain item `agentium backlog login` writes; `None`
     // leaves Backlog issues and PRs unfetched.
     backlog: Option<backlog::BacklogClient>,
+    backlog_keychain: Arc<smol::lock::Mutex<()>>,
+    backlog_login_attempt: Option<std::sync::Weak<backlog::Authorization>>,
+    backlog_notice: Option<String>,
     // Backlog issue key -> numeric issue id, needed to list PRs by issue.
-    // Ids are immutable, so entries are only dropped when the API key changes.
+    // Ids are immutable, so entries are only dropped when the signed-in account changes.
     backlog_issue_ids: HashMap<String, u64>,
     // Keys that Backlog reported as nonexistent (deleted issues, false-positive
     // branch segments like FIX-123); skipped on later polls to avoid re-resolving
@@ -1687,7 +1690,8 @@ impl AgentiumApp {
                 cx.notify();
             });
 
-        let backlog_credentials = cx.read_credentials(backlog::CREDENTIALS_URL);
+        let backlog_keychain = Arc::new(smol::lock::Mutex::new(()));
+        let startup_keychain = backlog_keychain.clone();
         cx.spawn(async move |this, cx| {
             // Wait for the login shell environment before probing: a Finder
             // launch starts with a minimal PATH, and probing too early would
@@ -1697,15 +1701,35 @@ impl AgentiumApp {
                 .background_executor()
                 .spawn(version_check_succeeds("gh"))
                 .await;
-            let backlog_credentials = backlog_credentials
-                .await
-                .log_err()
-                .flatten()
-                .and_then(|item| backlog::BacklogCredentials::from_keychain_item(item).log_err());
+            let _guard = startup_keychain.lock().await;
+            let Ok(read) = this.update(cx, |_, cx| cx.read_credentials(backlog::CREDENTIALS_URL)) else {
+                return;
+            };
+            let stored = read.await.and_then(|item| {
+                item.map(|(host, bytes)| {
+                    let host = backlog::normalize_space_host(&host)?;
+                    let credentials = backlog::Credentials::decode(&bytes)?;
+                    Ok((host, credentials))
+                })
+                .transpose()
+            });
             this.update(cx, |this, cx| {
                 this.gh_available = gh_available;
-                this.backlog = backlog_credentials
-                    .map(|credentials| backlog::BacklogClient::new(cx.http_client(), credentials));
+                if this.backlog.is_none() {
+                    match stored {
+                        Ok(Some((host, credentials))) => {
+                            this.backlog = Some(this.backlog_client(host, credentials, cx));
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            log::warn!("Could not load Backlog credentials: {error}");
+                            this.backlog_notice = Some(
+                                "Backlog · Check Keychain access or sign in again".into(),
+                            );
+                            cx.notify();
+                        }
+                    }
+                }
                 if gh_available || this.backlog.is_some() {
                     this.start_pr_polling(cx);
                     this.fetch_issue_metadata(true, cx);
@@ -1977,6 +2001,9 @@ impl AgentiumApp {
             board,
             _board_write_task: None,
             backlog: None,
+            backlog_keychain,
+            backlog_login_attempt: None,
+            backlog_notice: None,
             backlog_issue_ids: HashMap::new(),
             failed_backlog_issue_keys: HashSet::new(),
             _issue_fetch_task: None,
@@ -6080,7 +6107,7 @@ impl AgentiumApp {
         for issue in &task.issues {
             let (provider_available, provider) = match &issue.reference {
                 board::IssueRef::GitHub { .. } => (gh_available, "gh"),
-                board::IssueRef::Backlog { .. } => (backlog_available, "Backlog API key"),
+                board::IssueRef::Backlog { .. } => (backlog_available, "Backlog sign-in"),
             };
             if provider_available {
                 issue_refs.push(issue.reference.clone());
@@ -6096,7 +6123,7 @@ impl AgentiumApp {
             return match self.build_task_info_reply(task_id) {
                 Ok(mut reply) => {
                     warnings.push(
-                        "gh and the Backlog API key not available; showing cached values"
+                        "gh and Backlog sign-in unavailable; showing cached values"
                             .to_string(),
                     );
                     reply.warnings.extend(warnings);
@@ -7153,53 +7180,127 @@ impl AgentiumApp {
         }));
     }
 
-    /// `agentium backlog login`: checks `api_key` against the space, keeps it
-    /// in the Keychain and fetches Backlog issues and PRs with it from then on.
-    /// Returns the name of the user the key belongs to.
+    fn backlog_client(
+        &self,
+        host: String,
+        credentials: backlog::Credentials,
+        cx: &mut Context<Self>,
+    ) -> backlog::BacklogClient {
+        let (client, updates) =
+            backlog::BacklogClient::new(cx.http_client(), host.clone(), credentials);
+        let keychain = self.backlog_keychain.clone();
+        cx.spawn(async move |this, cx| {
+            while let Ok(update) = updates.recv().await {
+                // A refresh started before logout or an account switch must never
+                // restore the previous account, even if it finishes afterwards.
+                let _guard = keychain.lock().await;
+                if updates.is_closed() {
+                    break;
+                }
+                match update {
+                    backlog::CredentialUpdate::Save { bytes, reply } => {
+                        let Ok(write) = this.update(cx, |_, cx| {
+                            cx.write_credentials(backlog::CREDENTIALS_URL, &host, &bytes)
+                        }) else {
+                            break;
+                        };
+                        let result = write.await.context("could not save refreshed Backlog credentials");
+                        this.update(cx, |this, cx| {
+                            this.backlog_notice = result.is_err().then(|| {
+                                "Backlog · Could not save renewed access. Check Keychain access.".into()
+                            });
+                            cx.notify();
+                        }).log_err();
+                        if let Err(Err(error)) = reply.send(result) {
+                            log::warn!("{error:#}");
+                        }
+                    }
+                    backlog::CredentialUpdate::LoginRequired => {
+                        this.update(cx, |this, cx| {
+                            this.set_backlog(None, None, cx);
+                            this.backlog_notice = Some(format!(
+                                "Backlog · Sign in again\nagentium backlog login --space {host}"
+                            ));
+                        }).log_err();
+                        break;
+                    }
+                }
+            }
+        }).detach();
+        client
+    }
+
     pub fn backlog_login(
         &mut self,
         space: &str,
-        api_key: String,
+        client_id: String,
+        client_secret: String,
         cx: &mut Context<Self>,
     ) -> Task<anyhow::Result<String>> {
-        let space_host = match backlog::normalize_space_host(space) {
-            Ok(space_host) => space_host,
+        if client_id.trim().is_empty() || client_secret.trim().is_empty() {
+            return Task::ready(Err(anyhow::anyhow!(
+                "a Backlog Client ID and Client Secret are required"
+            )));
+        }
+        let host = match backlog::normalize_space_host(space) {
+            Ok(host) => host,
             Err(error) => return Task::ready(Err(error)),
         };
-        let client = backlog::BacklogClient::new(
-            cx.http_client(),
-            backlog::BacklogCredentials {
-                space_host,
-                api_key,
-            },
-        );
+        let authorization = match backlog::Authorization::start(&host, &client_id) {
+            Ok(authorization) => Arc::new(authorization),
+            Err(error) => return Task::ready(Err(error)),
+        };
+        let attempt = Arc::downgrade(&authorization);
+        self.backlog_login_attempt = Some(attempt.clone());
+        let keychain = self.backlog_keychain.clone();
+        let http = cx.http_client();
+        cx.open_url(authorization.url.as_str());
         cx.spawn(async move |this, cx| {
-            let user = client
-                .own_user()
-                .await
-                .with_context(|| format!("cannot sign in to {}", client.space_host()))?;
-            let write = this.update(cx, |_, cx| {
-                let credentials = client.credentials();
-                cx.write_credentials(
-                    backlog::CREDENTIALS_URL,
-                    &credentials.space_host,
-                    credentials.api_key.as_bytes(),
-                )
-            })?;
+            let code = authorization.code().await?;
+            let still_signing_in = |app: &Self| {
+                app.backlog_login_attempt
+                    .as_ref()
+                    .is_some_and(|active| active.ptr_eq(&attempt))
+            };
+            anyhow::ensure!(
+                this.read_with(cx, |this, _| still_signing_in(this))?,
+                "Backlog sign-in canceled"
+            );
+            let credentials =
+                backlog::Credentials::exchange(&*http, &host, client_id, client_secret, code)
+                    .await
+                    .context(
+                        "Backlog sign-in failed. Check your OAuth app credentials and redirect URI",
+                    )?;
+            let user = backlog::BacklogClient::verify_login(&*http, &host, &credentials).await?;
+            let bytes = serde_json::to_vec(&credentials)?;
+            let _guard = keychain.lock().await;
+            let write = this.update(cx, |this, cx| {
+                anyhow::ensure!(still_signing_in(this), "Backlog sign-in canceled");
+                anyhow::Ok(cx.write_credentials(backlog::CREDENTIALS_URL, &host, &bytes))
+            })??;
             write.await?;
             let user_name = user.name.unwrap_or_else(|| user.id.to_string());
             this.update(cx, |this, cx| {
-                this.set_backlog(Some(client), Some(user.id), cx)
+                let client = this.backlog_client(host, credentials, cx);
+                this.set_backlog(Some(client), Some(user.id), cx);
             })?;
             Ok(user_name)
         })
     }
 
-    /// `agentium backlog logout`: removes the API key from the Keychain and
-    /// stops fetching Backlog issues and PRs.
     pub fn backlog_logout(&mut self, cx: &mut Context<Self>) -> Task<anyhow::Result<()>> {
-        let read = cx.read_credentials(backlog::CREDENTIALS_URL);
+        if let Some(authorization) = self
+            .backlog_login_attempt
+            .take()
+            .and_then(|attempt| attempt.upgrade())
+        {
+            authorization.cancel();
+        }
+        let keychain = self.backlog_keychain.clone();
         cx.spawn(async move |this, cx| {
+            let _guard = keychain.lock().await;
+            let read = this.update(cx, |_, cx| cx.read_credentials(backlog::CREDENTIALS_URL))?;
             // Deleting an absent item fails, and logging out twice is not an error.
             if read.await?.is_some() {
                 this.update(cx, |_, cx| cx.delete_credentials(backlog::CREDENTIALS_URL))?
@@ -7216,7 +7317,7 @@ impl AgentiumApp {
         viewer_id: Option<u64>,
         cx: &mut Context<Self>,
     ) {
-        // Looked up with the previous key, which may belong to another user or
+        // Cached values may belong to another user or
         // another space where the same issue keys name other issues.
         self.backlog_issue_ids.clear();
         self.failed_backlog_issue_keys.clear();
@@ -7225,7 +7326,11 @@ impl AgentiumApp {
             self.backlog_viewer_ids
                 .insert(client.space_host().to_string(), viewer_id);
         }
+        if let Some(previous) = self.backlog.take() {
+            previous.close();
+        }
         self.backlog = client;
+        self.backlog_notice = None;
         if self.backlog.is_some() {
             if self._pr_poll_task.is_none() && !self.pr_polling_timed_out {
                 self.start_pr_polling(cx);
@@ -8963,17 +9068,17 @@ async fn github_viewer_login() -> Option<String> {
     (!login.is_empty()).then_some(login)
 }
 
-/// The client for the space at `web_host`. Agentium keeps a single API key, so
+/// The client for the space at `web_host`. Agentium connects to one space, so
 /// the repositories and PRs of any other space are left unfetched.
 fn backlog_client_for<'a>(
     backlog: Option<&'a backlog::BacklogClient>,
     web_host: &str,
 ) -> anyhow::Result<&'a backlog::BacklogClient> {
     let client = backlog
-        .ok_or_else(|| anyhow::anyhow!("Backlog API key not set; run `agentium backlog login`"))?;
+        .ok_or_else(|| anyhow::anyhow!("signed out of Backlog; run `agentium backlog login --space <host>`"))?;
     anyhow::ensure!(
         client.space_host() == web_host,
-        "the Backlog API key is for {}, not {web_host}",
+        "signed in to Backlog at {}, not {web_host}",
         client.space_host()
     );
     Ok(client)
@@ -9379,7 +9484,7 @@ pub async fn fetch_ci_status(
 /// Unlike `fetch_pr_list`, subprocess failures are propagated with `bail!`
 /// rather than logged and swallowed: this is also called from the CLI, where
 /// `log::warn!` output is otherwise invisible, so an expired `gh` login or
-/// Backlog API key must not silently look like "no PR found".
+/// Backlog session must not silently look like "no PR found".
 pub async fn fetch_pr_by_ref(
     reference: &board::PrRef,
     backlog: Option<&backlog::BacklogClient>,
@@ -9464,7 +9569,7 @@ pub async fn fetch_issue_metadata_for(
         board::IssueRef::GitHub { repo, number } => fetch_github_issue(repo, *number).await,
         board::IssueRef::Backlog { issue_key } => {
             let client = backlog.ok_or_else(|| {
-                anyhow::anyhow!("Backlog API key not set; run `agentium backlog login`")
+                anyhow::anyhow!("signed out of Backlog; run `agentium backlog login --space <host>`")
             })?;
             fetch_backlog_issue(client, issue_key).await
         }
@@ -9506,7 +9611,7 @@ async fn fetch_github_issue(repo: &str, number: u64) -> anyhow::Result<IssueMeta
     })
 }
 
-/// The issue is looked up in the API key's space: a board issue records only
+/// The issue is looked up in the signed-in space because a board issue records only
 /// its key, not the space it belongs to.
 async fn fetch_backlog_issue(
     client: &backlog::BacklogClient,
@@ -12850,6 +12955,16 @@ impl Render for AgentiumApp {
                                     .anchor(Anchor::BottomLeft)
                             }),
                     )
+                    .when_some(self.backlog_notice.as_ref(), |sidebar, notice| {
+                        sidebar.child(
+                            div()
+                                .px_2()
+                                .pb_2()
+                                .text_xs()
+                                .text_color(cx.theme().status().warning)
+                                .child(notice.clone()),
+                        )
+                    })
                     .when_some(self.codex_limits.as_ref(), |sidebar, limits| {
                         let now = chrono::Local::now().timestamp();
                         sidebar.child(
@@ -14498,7 +14613,7 @@ mod tests {
     }
 
     #[test]
-    fn task_fetch_inputs_omits_backlog_keys_without_a_backlog_api_key() {
+    fn task_fetch_inputs_omits_backlog_keys_when_signed_out() {
         let task = task_with("t", vec![backlog_issue("PROJ-1")], Vec::new());
         let (keys, _prs) = task_fetch_inputs(&[&task], false);
         assert!(keys.is_empty());

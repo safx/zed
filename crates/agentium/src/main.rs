@@ -80,7 +80,7 @@ enum Command {
         #[command(subcommand)]
         action: TodoAction,
     },
-    /// The Backlog API key used to fetch Backlog issues and PRs
+    /// Backlog OAuth sign-in for issues and PRs
     Backlog {
         #[command(subcommand)]
         action: BacklogAction,
@@ -116,14 +116,15 @@ enum Command {
 
 #[derive(clap::Subcommand)]
 enum BacklogAction {
-    /// Register the API key of a Backlog space, read from stdin. Requires a
-    /// running Agentium, which checks the key before keeping it in the Keychain
+    /// Sign in through your browser with a personal Backlog OAuth app.
+    /// Register http://127.0.0.1:5034/callback and supply the Client ID
+    /// and Client Secret on separate lines of stdin. Requires a running Agentium.
     Login {
         /// The space host, e.g. example.backlog.jp
         #[arg(long)]
         space: String,
     },
-    /// Remove the registered API key
+    /// Remove the local Backlog OAuth credentials from the Keychain
     Logout,
 }
 
@@ -1189,11 +1190,19 @@ fn cli_request(request: serde_json::Value) -> anyhow::Result<serde_json::Value> 
 fn run_backlog_action(action: BacklogAction) -> anyhow::Result<()> {
     match action {
         BacklogAction::Login { space } => {
-            let api_key = read_backlog_api_key()?;
+            let space = agentium::backlog::normalize_space_host(&space)?;
+            eprintln!(
+                "Register a personal OAuth app at https://backlog.com/ja/developer/\nRedirect URI: {}",
+                agentium::backlog::REDIRECT_URI
+            );
+            let client_id = read_backlog_field("Client ID")?;
+            let client_secret = read_backlog_field("Client Secret")?;
+            eprintln!("Authorize Agentium in your browser to sign in to {space}.");
             let response = cli_request(serde_json::json!({
-                "type": "backlog_login",
+                "type": "backlog_oauth_login",
                 "space": space,
-                "api_key": api_key,
+                "client_id": client_id,
+                "client_secret": client_secret,
             }))?;
             println!(
                 "Signed in to {space} as {}",
@@ -1202,27 +1211,26 @@ fn run_backlog_action(action: BacklogAction) -> anyhow::Result<()> {
         }
         BacklogAction::Logout => {
             cli_request(serde_json::json!({ "type": "backlog_logout" }))?;
-            println!("Removed the Backlog API key");
+            println!("Removed local Backlog OAuth credentials");
         }
     }
     Ok(())
 }
 
-/// The first line of stdin, read without echo when stdin is a terminal.
-fn read_backlog_api_key() -> anyhow::Result<String> {
+fn read_backlog_field(label: &str) -> anyhow::Result<String> {
     let stdin = std::io::stdin();
     let mut line = String::new();
     if std::io::IsTerminal::is_terminal(&stdin) {
-        eprint!("Backlog API key: ");
+        eprint!("{label}: ");
         let _echo_off = TerminalEchoOff::new()?;
         stdin.read_line(&mut line)?;
         eprintln!();
     } else {
         stdin.read_line(&mut line)?;
     }
-    let api_key = line.trim().to_string();
-    anyhow::ensure!(!api_key.is_empty(), "no API key was given on stdin");
-    Ok(api_key)
+    let value = line.trim().to_string();
+    anyhow::ensure!(!value.is_empty(), "no {label} was given on stdin");
+    Ok(value)
 }
 
 /// Turns off echo on the terminal at stdin until dropped.
@@ -2725,10 +2733,10 @@ fn cli_connection_reply(
     let mut request = String::new();
     stream.read_to_string(&mut request)?;
     let request: serde_json::Value = serde_json::from_str(&request)?;
-    let reply_timeout = if request["type"].as_str() == Some("permission_request") {
-        PERMISSION_REPLY_TIMEOUT
-    } else {
-        CLI_REPLY_TIMEOUT
+    let reply_timeout = match request["type"].as_str() {
+        Some("permission_request") => PERMISSION_REPLY_TIMEOUT,
+        Some("backlog_oauth_login") => std::time::Duration::from_secs(240),
+        _ => CLI_REPLY_TIMEOUT,
     };
     let (reply_sender, reply_receiver) = std::sync::mpsc::channel();
     msg_sender
@@ -2832,10 +2840,11 @@ fn handle_cli_request(
         });
     }
 
-    if request["type"].as_str() == Some("backlog_login") {
+    if request["type"].as_str() == Some("backlog_oauth_login") {
         let login = app.backlog_login(
             request["space"].as_str().unwrap_or_default(),
-            request["api_key"].as_str().unwrap_or_default().to_string(),
+            request["client_id"].as_str().unwrap_or_default().to_string(),
+            request["client_secret"].as_str().unwrap_or_default().to_string(),
             cx,
         );
         return cx.spawn(async move |_this, _cx| match login.await {
