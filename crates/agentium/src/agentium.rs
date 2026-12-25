@@ -7027,8 +7027,7 @@ impl AgentiumApp {
     fn deploy_issue_context_menu(
         &mut self,
         task_id: Uuid,
-        reference: board::IssueRef,
-        url: Option<String>,
+        issue: &board::IssueLink,
         position: Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -7036,7 +7035,7 @@ impl AgentiumApp {
         let this = cx.entity();
         self.badge_menu.take();
         let context_menu = ContextMenu::build(window, cx, |menu, window, _| {
-            let menu = if let Some(url) = url {
+            let menu = if let Some(url) = issue.url.clone() {
                 menu.entry(
                     "Open in Browser",
                     None,
@@ -7047,7 +7046,8 @@ impl AgentiumApp {
             } else {
                 menu
             };
-            menu.entry(
+            let reference = issue.reference.clone();
+            add_issue_copy_entries(menu, issue).entry(
                 "Remove from Task",
                 None,
                 window.handler_for(&this, move |this, _window, cx| {
@@ -9630,6 +9630,25 @@ async fn fetch_backlog_issue(
     })
 }
 
+fn add_issue_copy_entries(menu: ContextMenu, issue: &board::IssueLink) -> ContextMenu {
+    let board::IssueRef::Backlog { issue_key } = &issue.reference else {
+        return menu;
+    };
+    let copy = |text: String| {
+        move |_: &mut Window, cx: &mut App| {
+            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+        }
+    };
+    let menu = menu.entry("Copy issue key", None, copy(issue_key.clone()));
+    let label = "Copy issue key and summary";
+    match issue.title.as_deref().map(str::trim) {
+        Some(summary) if !summary.is_empty() => {
+            menu.entry(label, None, copy(format!("{issue_key} {summary}")))
+        }
+        _ => menu.item(ui::ContextMenuEntry::new(label).disabled(true)),
+    }
+}
+
 /// The small green "b" square used to mark a Backlog issue or PR row where
 /// the provider isn't otherwise obvious (task rows can mix GitHub and
 /// Backlog; arena rows don't need it since the provider is implied by the
@@ -9946,7 +9965,7 @@ impl AgentiumApp {
                 .find(|task| task.id == task_id)
                 .cloned()
             {
-                for issue in &task.issues {
+                for issue in task.issues {
                     content = content.child(self.render_issue_row(task_id, issue, &colors, cx));
                 }
                 content = content.children(self.render_plans(task_id, overview, &overview_entity, window, cx));
@@ -12529,14 +12548,12 @@ impl AgentiumApp {
     fn render_issue_row(
         &self,
         task_id: Uuid,
-        issue: &board::IssueLink,
+        issue: board::IssueLink,
         colors: &theme::ThemeColors,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let reference = issue.reference.clone();
-        let label = reference.short_label();
+        let label = issue.reference.short_label();
         let url_for_click = issue.url.clone();
-        let url_for_menu = issue.url.clone();
 
         let provider_badge: AnyElement = match &issue.reference {
             board::IssueRef::GitHub { .. } => Icon::new(IconName::Github)
@@ -12591,14 +12608,7 @@ impl AgentiumApp {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                    this.deploy_issue_context_menu(
-                        task_id,
-                        reference.clone(),
-                        url_for_menu.clone(),
-                        event.position,
-                        window,
-                        cx,
-                    );
+                    this.deploy_issue_context_menu(task_id, &issue, event.position, window, cx);
                 }),
             )
             .into_any_element()
@@ -14273,6 +14283,62 @@ mod tests {
             state: None,
             url: None,
         }
+    }
+
+    #[gpui::test]
+    fn backlog_issue_menu_copies_the_key_and_full_summary(cx: &mut gpui::TestAppContext) {
+        fn open_menu<'a>(
+            cx: &'a mut gpui::TestAppContext,
+            issue: &IssueLink,
+        ) -> &'a mut gpui::VisualTestContext {
+            let (_, visual) = cx.add_window_view(|window, cx| {
+                ui::ContextMenu::new(window, cx, |menu, _, _| {
+                    super::add_issue_copy_entries(menu, issue)
+                })
+            });
+            visual
+        }
+
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+        let key = "BLG_AI_INTEGRATION-1001";
+        let summary = "AI アシスタントの会話履歴から過去ターンのツール結果を除き、課題一覧は短い形で残して入力トークンを減らす";
+        let mut issue = backlog_issue(key);
+        issue.state = Some("処理中".to_string());
+        let key_entry = "MENU_ITEM-Copy issue key";
+        let summary_entry = "MENU_ITEM-Copy issue key and summary";
+        let combined = format!("{key} {summary}");
+        for (title, selector, expected) in [
+            (Some(summary), key_entry, key),
+            (Some(summary), summary_entry, combined.as_str()),
+            (None, key_entry, key),
+            (None, summary_entry, "unchanged"),
+            (Some("   "), summary_entry, "unchanged"),
+        ] {
+            issue.title = title.map(str::to_owned);
+            let visual = open_menu(cx, &issue);
+            visual.write_to_clipboard(gpui::ClipboardItem::new_string("unchanged".to_string()));
+            let bounds = visual.debug_bounds(selector).expect("copy menu entry");
+            visual.simulate_click(bounds.center(), gpui::Modifiers::none());
+            let copied = visual.read_from_clipboard().and_then(|item| item.text());
+            assert_eq!(
+                copied.as_deref(),
+                Some(expected),
+                "{selector} with {title:?}"
+            );
+        }
+
+        issue.title = Some(summary.to_string());
+        issue.reference = IssueRef::GitHub {
+            repo: "owner/repo".into(),
+            number: 1,
+        };
+        let visual = open_menu(cx, &issue);
+        assert!(visual.debug_bounds(key_entry).is_none());
+        assert!(visual.debug_bounds(summary_entry).is_none());
     }
 
     #[test]
