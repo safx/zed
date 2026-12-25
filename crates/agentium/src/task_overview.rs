@@ -1,7 +1,7 @@
-use crate::{AgentiumApp, inbox_todo_view::InboxTodoView};
 use crate::{
-    QuestionTextStyles,
-    inbox_todo_view::{InboxTodoKind, ItemStatus, TodoOutcome},
+    AgentiumApp, PrInfo, PrStatus, QuestionTextStyles,
+    board::PrRef,
+    inbox_todo_view::{InboxTodoKind, InboxTodoView, ItemStatus, TodoOutcome},
     task_plan::{Document, Plan, Status, Step},
 };
 use gpui::{prelude::*, *};
@@ -16,6 +16,8 @@ pub(crate) enum OverviewScope {
     Arena(EntityId),
 }
 
+type PullRequestEntry = (PrInfo, Option<(Uuid, PrRef)>);
+
 /// The always-visible column beside the sidebar. It is not a pane item: it
 /// shows whichever task (or task-less arena) the sidebar selection points at.
 pub(crate) struct TaskOverview {
@@ -26,6 +28,7 @@ pub(crate) struct TaskOverview {
     pub(crate) todo_view: Option<Entity<InboxTodoView>>,
     /// The answered questions are unfolded, as To do's Done can be.
     pub(crate) show_answered_questions: bool,
+    pub(crate) show_merged_prs: bool,
     pub(crate) plans: OverviewPlans,
     _subscription: Subscription,
 }
@@ -39,10 +42,65 @@ impl TaskOverview {
             focus_handle: cx.focus_handle(),
             todo_view: None,
             show_answered_questions: false,
+            show_merged_prs: false,
             plans: Default::default(),
             _subscription: subscription,
         }
     }
+
+    pub(crate) fn pull_request_rows(
+        &mut self,
+        entries: Vec<PullRequestEntry>,
+        view: &Entity<Self>,
+        render_row: impl Fn(PullRequestEntry) -> AnyElement,
+    ) -> Vec<AnyElement> {
+        let (merged, others): (Vec<_>, Vec<_>) = entries
+            .into_iter()
+            .partition(|(pr, _)| pr.status == PrStatus::Merged);
+        let mut rows: Vec<_> = others.into_iter().map(&render_row).collect();
+        if merged.is_empty() {
+            self.show_merged_prs = false;
+            return rows;
+        }
+        rows.push(fold_toggle(
+            "merged-prs",
+            "Merged",
+            merged.len(),
+            self.show_merged_prs,
+            view.downgrade(),
+            |overview| overview.show_merged_prs = !overview.show_merged_prs,
+        ));
+        if self.show_merged_prs {
+            rows.extend(merged.into_iter().map(render_row));
+        }
+        rows
+    }
+}
+
+fn fold_toggle(
+    id: &'static str,
+    title: &str,
+    count: usize,
+    shown: bool,
+    view: WeakEntity<TaskOverview>,
+    toggle: fn(&mut TaskOverview),
+) -> AnyElement {
+    let arrow = crate::inbox_todo_view::fold_arrow(shown);
+    h_flex()
+        .flex_shrink_0()
+        .justify_center()
+        .debug_selector(|| format!("{id}-toggle"))
+        .child(
+            Button::new(id, format!("{arrow} {title} · {count}")).on_click(move |_, _, cx| {
+                if let Some(view) = view.upgrade() {
+                    view.update(cx, |overview, cx| {
+                        toggle(overview);
+                        cx.notify();
+                    });
+                }
+            }),
+        )
+        .into_any_element()
 }
 
 impl Render for TaskOverview {
@@ -205,24 +263,14 @@ impl OverviewPlans {
     }
 
     fn archive_toggle(&self, count: usize, view: WeakEntity<TaskOverview>) -> AnyElement {
-        let arrow = crate::inbox_todo_view::fold_arrow(self.show_archived);
-        h_flex()
-            .flex_shrink_0()
-            .justify_center()
-            .debug_selector(|| "archived-plans-toggle".into())
-            .child(
-                Button::new("archived-plans", format!("{arrow} Archived · {count}")).on_click(
-                    move |_, _, cx| {
-                        if let Some(view) = view.upgrade() {
-                            view.update(cx, |overview, cx| {
-                                overview.plans.show_archived = !overview.plans.show_archived;
-                                cx.notify();
-                            });
-                        }
-                    },
-                ),
-            )
-            .into_any_element()
+        fold_toggle(
+            "archived-plans",
+            "Archived",
+            count,
+            self.show_archived,
+            view,
+            |overview| overview.plans.show_archived = !overview.plans.show_archived,
+        )
     }
 
     pub(crate) fn item_anchor(&mut self, id: u64) -> ScrollAnchor {
@@ -1386,7 +1434,7 @@ mod tests {
         PlanEmphasis, QuestionTextStyles, Status, TaskOverview, TodoOutcome, change_label,
         plan_links,
     };
-    use crate::InboxAsker;
+    use crate::{InboxAsker, PrStatus};
     use gpui::{
         AppContext as _, Context, Entity, FontWeight, InteractiveElement, IntoElement, Modifiers,
         ParentElement as _, Render, Styled, Subscription, TestAppContext, VisualTestContext,
@@ -1575,15 +1623,29 @@ mod tests {
         }
     }
 
-    fn open_plan(
-        cx: &mut TestAppContext,
-        steps: serde_json::Value,
-    ) -> (Entity<Example>, &mut VisualTestContext) {
+    fn test_overview(cx: &mut TestAppContext) -> Entity<TaskOverview> {
         cx.update(|cx| {
             let settings = settings::SettingsStore::test(cx);
             cx.set_global(settings);
             theme_settings::init(theme::LoadThemes::JustBase, cx);
         });
+        cx.new(|cx| TaskOverview {
+            scope: None,
+            app: WeakEntity::new_invalid(),
+            focus_handle: cx.focus_handle(),
+            todo_view: None,
+            show_answered_questions: false,
+            show_merged_prs: false,
+            plans: OverviewPlans::default(),
+            _subscription: Subscription::new(|| {}),
+        })
+    }
+
+    fn open_plan(
+        cx: &mut TestAppContext,
+        steps: serde_json::Value,
+    ) -> (Entity<Example>, &mut VisualTestContext) {
+        let view = test_overview(cx);
         let id = Uuid::nil();
         let plan = Plan {
             id,
@@ -1603,15 +1665,6 @@ mod tests {
             }))
             .expect("example"),
         };
-        let view = cx.new(|cx| TaskOverview {
-            scope: None,
-            app: WeakEntity::new_invalid(),
-            focus_handle: cx.focus_handle(),
-            todo_view: None,
-            show_answered_questions: false,
-            plans: OverviewPlans::default(),
-            _subscription: Subscription::new(|| {}),
-        });
         cx.add_window_view(|_, cx| Example {
             plan,
             restore_conflict: false,
@@ -1624,6 +1677,74 @@ mod tests {
         let arrow = cx.debug_bounds(selector).expect("step disclosure");
         cx.simulate_click(arrow.center(), Modifiers::none());
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn merged_pull_requests_fold_below_other_pull_requests(cx: &mut TestAppContext) {
+        struct PullRequests {
+            view: Entity<TaskOverview>,
+            statuses: Vec<PrStatus>,
+            _subscription: Subscription,
+        }
+
+        impl Render for PullRequests {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let entries = (1..)
+                    .zip(&self.statuses)
+                    .map(|(number, status)| {
+                        let mut pr = crate::tests::github_pr(number, "");
+                        pr.status = *status;
+                        (pr, None)
+                    })
+                    .collect();
+                let rows = self.view.update(cx, |overview, _| {
+                    overview.pull_request_rows(entries, &self.view, |(pr, _)| {
+                        gpui::div()
+                            .debug_selector(|| format!("pr-{}", pr.number))
+                            .h(px(20.))
+                            .into_any_element()
+                    })
+                });
+                ui::v_flex().w(px(360.)).children(rows)
+            }
+        }
+
+        use PrStatus::{Closed, Merged, Open};
+        let view = test_overview(cx);
+        let (example, cx) = cx.add_window_view(|_, cx| PullRequests {
+            statuses: vec![Merged, Open, Merged, Closed],
+            _subscription: cx.observe(&view, |_, _, cx| cx.notify()),
+            view,
+        });
+        cx.run_until_parked();
+        let toggle = "merged-prs-toggle";
+        assert!(cx.debug_bounds("pr-1").is_none());
+        assert!(cx.debug_bounds("pr-3").is_none());
+        toggle_step(cx, toggle);
+        let positions = ["pr-2", "pr-4", toggle, "pr-1", "pr-3"]
+            .map(|selector| cx.debug_bounds(selector).map(|bounds| bounds.origin.y));
+        assert!(positions.iter().all(Option::is_some));
+        assert!(positions.is_sorted_by(|first, second| first < second));
+        toggle_step(cx, toggle);
+        assert!(cx.debug_bounds("pr-1").is_none());
+        assert!(cx.debug_bounds("pr-2").is_some());
+
+        let set_statuses = |statuses, cx: &mut VisualTestContext| {
+            example.update(cx, |example, cx| {
+                example.statuses = statuses;
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        set_statuses(vec![Merged; 8], cx);
+        assert!(cx.debug_bounds("pr-8").is_none());
+        toggle_step(cx, toggle);
+        assert!(cx.debug_bounds("pr-8").is_some());
+        set_statuses(vec![Open], cx);
+        assert!(cx.debug_bounds(toggle).is_none());
+        set_statuses(vec![Merged], cx);
+        assert!(cx.debug_bounds(toggle).is_some());
+        assert!(cx.debug_bounds("pr-1").is_none());
     }
 
     #[gpui::test]

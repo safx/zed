@@ -2236,6 +2236,7 @@ impl AgentiumApp {
         self.overview.update(cx, |overview, cx| {
             if overview.scope != scope {
                 overview.scope = scope;
+                overview.show_merged_prs = false;
                 overview.plans = Default::default();
                 cx.notify();
             }
@@ -9983,7 +9984,7 @@ impl AgentiumApp {
         // The task's PRs in the order they were linked, then the ones only
         // found from a branch: another author's, or an arena's that no task
         // records into.
-        let mut entries: Vec<(PrInfo, Option<(Uuid, board::PrRef)>)> = Vec::new();
+        let mut entries = Vec::new();
         let mut unfetched_prs = Vec::new();
         for reference in linked_prs {
             let pr = fetched
@@ -10017,7 +10018,7 @@ impl AgentiumApp {
                     ),
                 );
             }
-            for (pr, task_link) in entries {
+            let rows = overview.pull_request_rows(entries, &overview_entity, |(pr, task_link)| {
                 let ci = arena_ids
                     .iter()
                     .filter(|id| {
@@ -10036,32 +10037,33 @@ impl AgentiumApp {
                 let task_link = task_link.filter(|_| checked_out_in.is_none());
                 let (status, review) =
                     self.render_pr_elements("overview-pr", &pr, ci, None, true, true, task_link, cx);
-                content = content.child(
-                    v_flex()
-                        .pl_5()
-                        .gap_1()
-                        .child(div().text_sm().child(pr.title.clone()))
-                        .child(
-                            h_flex()
-                                .gap_1()
-                                .child(status)
-                                .children(review)
-                                .children(checked_out_in.map(|directory| {
-                                    h_flex()
-                                        .gap_0p5()
-                                        .items_center()
-                                        .text_color(colors.text_muted)
-                                        .child(
-                                            Icon::new(IconName::Folder)
-                                                .size(IconSize::XSmall)
-                                                .color(Color::Muted),
-                                        )
-                                        .child(directory)
-                                })),
-                        ),
-                );
-            }
+                v_flex()
+                    .pl_5()
+                    .gap_1()
+                    .child(div().text_sm().child(pr.title.clone()))
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(status)
+                            .children(review)
+                            .children(checked_out_in.map(|directory| {
+                                h_flex()
+                                    .gap_0p5()
+                                    .items_center()
+                                    .text_color(colors.text_muted)
+                                    .child(
+                                        Icon::new(IconName::Folder)
+                                            .size(IconSize::XSmall)
+                                            .color(Color::Muted),
+                                    )
+                                    .child(directory)
+                            })),
+                    )
+                    .into_any_element()
+            });
+            content = content.children(rows);
         } else {
+            overview.show_merged_prs = false;
             content = content.child(Label::new("No pull requests found.").color(Color::Muted));
         }
         let arenas: Vec<_> = self
@@ -14519,7 +14521,7 @@ mod tests {
         );
     }
 
-    fn github_pr(number: u32, html_url: &str) -> PrInfo {
+    pub(super) fn github_pr(number: u32, html_url: &str) -> PrInfo {
         PrInfo {
             number,
             title: "".into(),
