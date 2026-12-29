@@ -452,7 +452,7 @@ enum TodoAction {
     },
     /// Print this task's open items and this arena's pending questions
     List {
-        /// Include done items
+        /// Include done items, answered questions with their answers, and skipped questions
         #[arg(long)]
         all: bool,
     },
@@ -1485,6 +1485,59 @@ fn print_todo_entries(items: &[agentium::TodoListEntry]) {
     }
 }
 
+fn write_todo_questions(
+    output: &mut impl std::io::Write,
+    response: &serde_json::Value,
+) -> std::io::Result<()> {
+    for field in ["questions", "resolved_questions"] {
+        let Some(questions) = response[field].as_array() else {
+            continue;
+        };
+        for question in questions {
+            let owner = question["owner"].as_str().unwrap_or("Agent");
+            let access = if question["own"].as_bool() == Some(true) {
+                "this tab"
+            } else {
+                "read-only"
+            };
+            writeln!(
+                output,
+                "Question #{} · {owner} ({access}): {}",
+                question["id"],
+                question["question"].as_str().unwrap_or_default()
+            )?;
+            if let Some(resolution) = question["resolution"].as_str() {
+                for line in resolution.lines() {
+                    writeln!(output, "  {line}")?;
+                }
+                continue;
+            }
+            if let Some(context) = question["context"].as_str() {
+                writeln!(output, "  {context}")?;
+            }
+            if let Some(options) = question["options"].as_array() {
+                for (index, option) in options.iter().enumerate() {
+                    let recommended = if question["recommended"].as_u64() == Some(index as u64) {
+                        " (recommended)"
+                    } else {
+                        ""
+                    };
+                    writeln!(
+                        output,
+                        "  {}. {}{recommended}",
+                        index + 1,
+                        option["label"].as_str().unwrap_or_default()
+                    )?;
+                }
+            }
+            if question["assumed"].as_bool() == Some(true) {
+                writeln!(output, "  Continuing with the recommended option")?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn run_todo_action(action: TodoAction) -> anyhow::Result<()> {
     match action {
         TodoAction::Ask {
@@ -1607,22 +1660,7 @@ fn run_todo_action(action: TodoAction) -> anyhow::Result<()> {
                 println!("This task:");
                 print_todo_entries(&items);
             }
-            if let Some(questions) = response["questions"].as_array() {
-                for question in questions {
-                    println!("Question #{} · {}{}: {}", question["id"],
-                        question["owner"].as_str().unwrap_or("Agent"),
-                        if question["own"].as_bool() == Some(true) { " (this tab)" } else { " (read-only)" },
-                        question["question"].as_str().unwrap_or_default());
-                    if let Some(context) = question["context"].as_str() { println!("  {context}"); }
-                    if let Some(options) = question["options"].as_array() {
-                        for (index, option) in options.iter().enumerate() {
-                            println!("  {}. {}{}", index + 1, option["label"].as_str().unwrap_or_default(),
-                                if question["recommended"].as_u64() == Some(index as u64) { " (recommended)" } else { "" });
-                        }
-                    }
-                    if question["assumed"].as_bool() == Some(true) { println!("  Continuing with the recommended option"); }
-                }
-            }
+            write_todo_questions(&mut std::io::stdout().lock(), &response)?;
             Ok(())
         }
     }
@@ -2301,6 +2339,40 @@ mod inbox_cli_tests {
         );
         assert_eq!(inbox_option_json(&options[1]), serde_json::json!({ "label": "UTC 0:00" }));
         assert_eq!(inbox_option_json(&options[2])["label"], "--assume");
+    }
+
+    #[test]
+    fn todo_list_prints_saved_decisions_after_pending_questions() -> anyhow::Result<()> {
+        let mut response = serde_json::json!({
+            "questions": [{
+                "id": 4, "question": "Time zone?", "owner": "agent", "own": false,
+                "options": [{"label": "JST"}], "recommended": 0, "assumed": true,
+            }],
+        });
+        let mut output = Vec::new();
+        super::write_todo_questions(&mut output, &response)?;
+        let pending = "Question #4 · agent (read-only): Time zone?\n  1. JST (recommended)\n  Continuing with the recommended option\n";
+        assert_eq!(output, pending.as_bytes());
+
+        response["resolved_questions"] = serde_json::json!([
+            {"id": 3, "question": "Allow?", "owner": "inspector", "own": true,
+             "resolution": "Answered: 承認\nNote: GET 200 only"},
+            {"id": 2, "question": "When?", "owner": "agent", "own": false,
+             "resolution": "Answered by Task Coordinator: Friday"},
+            {"id": 1, "question": "Retry?", "owner": "agent", "own": false,
+             "resolution": "Skipped · no answer sent"},
+        ]);
+        output.clear();
+        super::write_todo_questions(&mut output, &response)?;
+        assert_eq!(
+            String::from_utf8(output)?,
+            format!(
+                "{pending}Question #3 · inspector (this tab): Allow?\n  Answered: 承認\n  Note: GET 200 only\n\
+                 Question #2 · agent (read-only): When?\n  Answered by Task Coordinator: Friday\n\
+                 Question #1 · agent (read-only): Retry?\n  Skipped · no answer sent\n"
+            )
+        );
+        Ok(())
     }
 
     #[test]

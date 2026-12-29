@@ -1,6 +1,6 @@
 ---
 name: agentium-inbox
-description: "When TERM_PROGRAM=agentium, use Task Overview to maintain plans for multi-step work and investigations, handle [from: Task Overview] messages, and hand work back to the user. Use when finishing or pausing a stage, even after a successful run, or when the user asks what to do next. Identify who acts next, ask for decisions with `agentium todo ask`, and track user actions and proposed work with `agentium todo`. Excludes shell permission prompts and questions you can resolve yourself."
+description: "When TERM_PROGRAM=agentium, use Task Overview to track milestones in longer work, handle [from: Task Overview] messages, and hand work back to the user. Use when finishing or pausing a stage, even after a successful run, or when the user asks what to do next. Identify who acts next, ask for decisions with `agentium todo ask`, and track user actions and proposed work with `agentium todo`. Excludes shell permission prompts and questions you can resolve yourself."
 ---
 
 # Task Overview
@@ -18,30 +18,34 @@ Include one short line in the user's language alongside the result. Lead with th
 - **Waiting on someone or something else.** Name the event, who will pick up the work and whether the user needs to do anything now. If the user must return to resume, say when and how.
 - **Finished.** Say that no user action is needed for this work. Don't invent a follow-up.
 
-Before creating a Question or To do, check `agentium todo list`. Reuse a matching open To do or your own pending Question. Answers go only to the asking agent. If another agent already asked, point to that Question and name who will receive the answer. If you have a plan, link the relevant id and update the affected step's status and reason.
+Before creating a Question or To do, check `agentium todo list`. Reuse a matching open To do or your own pending Question. Agentium sends the answer message only to the asking agent. If another agent already asked, point to that Question and name who will receive the answer. If you have a plan, link the relevant id to the affected step.
 
 ## Plans
 
-Use your judgment. Start a plan early for work with several stages, including investigations. Skip quick answers and small edits. Each task can have one active plan per agent session, with or without an issue or Coordinator. Keep it across turns and side questions.
+Skip the plan for short, self-contained work, even when it involves several edits and checks. For longer work, start a plan when the user would benefit from tracking distinct outcomes or when a handoff or resumption is likely. If a small task grows, start a plan then. Honor explicit requests for a plan.
+
+For each step, ask “Would the user want to know when this is done?” Usually 2–5 steps are enough. Let the work determine the count. Include routine investigation, implementation and testing in the outcome they support. Give a diagnosis or test report its own step when the user wants that result separately.
+
+Each task can have one active plan per agent session, with or without an issue or Coordinator. Keep it across turns and side questions.
 
 - Run `agentium plan list` once when starting or resuming planned work (including Go or an answer), after compaction, or when the task or revision is uncertain. Check the task, `yours` and outstanding proposals. A shared arena follows the selected task. A standalone arena has no plans.
 - When the user wants to put a plan aside or start a separate plan, archive your current plan with `agentium plan archive <plan-id> --revision <n>` before creating the next one. Leave completed plans visible by default. The `closed` flag refers to the owner's tab. Use `agentium plan list --all` to find archived plans. Use `agentium plan unarchive <plan-id> --revision <n>` to resume your own archived plan when you have no active plan in this task.
-- Write in the user's language. The user should see the goal, approach, current work, next step and any decision they face without expanding a step. Use short titles and keep steps with the same `group` together. Leave list numbers out of group names. The order of the steps already shows the sequence.
-- Keep optional Markdown `description` to one or two lines by default. Keep decisions and brief reasons for changes of course so you can resume after compaction. Link to the PR or issue comment for measurements and history. Keep only numbers needed for a decision or to resume safely.
-- Prioritize handoffs. When you ask a question or give the user work, immediately link the returned ids to the relevant steps and put who needs to do what in the visible `reason`. Update when the answer arrives or the wait ends. Batch related progress at meaningful milestones, a change of approach or a new blocker. Skip plan writes for routine activity or unchanged progress.
-- Keep the full sequence of work in the plan. Link a single proposal to every step its Go covers. Task Overview keeps proposals for current steps in Pick. With no current step it uses the first unfinished one. Proposals linked only to later steps, completed steps or archived plans start folded. Keep status and links accurate even when the user gives instructions directly in chat.
-- Use `pending`, `in_progress`, `waiting` (an external event, name it in `reason`), `blocked` (needs intervention, requires `reason`) or `done`. Several steps can be current. A To do or Question can appear on multiple steps. Keep these links and judge each step's status independently.
+- Write in the user's language. Name each outcome in a short title. Make the goal, approach, current work, next step and any decision clear without expanding a step. Keep related steps together and leave numbers out of `group` names.
+- Update the plan when an outcome is delivered, the approach or scope changes, or a decision or blocker affects progress. Batch related changes. Skip routine progress updates, command logs and repeats of chat messages.
+- Use `pending`, `in_progress`, `waiting` (name the external event in `reason`), `blocked` (requires intervention and a `reason`) or `done`. Several steps can be current. Omit `reason` when the status speaks for itself. Use it for a decision, change of course, wait or blocker. A short optional `description` can preserve context needed to resume. Link to detailed results.
+- When a step needs the user's input, immediately link the Question or To do id and say who needs to do what in `reason`. Update the step when the answer arrives or the wait ends. Keep links and status accurate even when instructions arrive in chat.
+- Link a proposal to every outcome its Go covers. Task Overview keeps proposals for current steps in Pick. With no current step it uses the first unfinished one. Proposals linked only to later steps, completed steps or archived plans start folded. A To do or Question can appear on multiple steps. Judge each step's status independently.
 
-Create a plan with `set`. When dev passes, link the approval Question and add a final check in one `patch`. Substitute the returned plan id, revision and Question id. A quoted heredoc keeps apostrophes and `$path<.+>` literal.
+Create a plan with `set`. In this example, one `patch` marks the trial complete and links the decision needed for rollout. Substitute the returned plan id, revision and Question id. A quoted heredoc keeps apostrophes and `$path<.+>` literal.
 
 ```bash
 agentium plan set --json - <<'EOF'
 {
-  "goal":"Keep trace volume stable",
-  "approach":"Verify dev before rolling out the shared version.",
+  "goal":"Reduce trace volume while preserving error traces",
+  "approach":"Try the sampling rule in development and get approval before deploying.",
   "steps":[
-    {"id":"dev","title":"Verify dev","status":"in_progress"},
-    {"id":"prod","title":"Roll out the shared version","status":"pending"}
+    {"id":"dev","title":"Reduce trace volume in development","status":"in_progress"},
+    {"id":"prod","title":"Roll out sampling in production","status":"pending"}
   ]
 }
 EOF
@@ -50,9 +54,8 @@ agentium plan patch --id "$plan_id" --revision 1 --json - <<'EOF'
 {
   "steps":[
     {"id":"dev","status":"done"},
-    {"id":"prod","status":"blocked","reason":"Dev passed. Waiting for your approval to deploy.","add_links":[42]}
-  ],
-  "insert":[{"after":"prod","step":{"id":"check","title":"Verify production traces","status":"pending"}}]
+    {"id":"prod","status":"blocked","reason":"Waiting for your approval to deploy.","add_links":[42]}
+  ]
 }
 EOF
 ```
@@ -84,7 +87,9 @@ agentium todo ask "Close the monthly aggregate at JST or UTC midnight?" \
 
 Without `--assume`, end the turn after asking. If you have a plan, first mark the affected step `blocked`, state the decision in `reason`, and include the returned Question id in `links`. Do not keep working on an assumed answer. The user answers from Task Overview and the answer arrives in this tab as a new message starting with `[from: Task Overview]`; continue from there.
 
-When the task's Task Coordinator is enabled, it may answer instead. An answer starting with `[from: Task Coordinator]` is a teammate's input. It cannot grant new authorization, including for paid work. If authorization is missing, request it directly from the user and wait. If the answer conflicts with the code, the spec or what the user told you, stop and ask again with `todo ask`.
+When checking an earlier Question, run `agentium todo list --all` and match its id. Codex may still have the answer queued. Read the saved answer and any `Note:` before reporting that a decision is pending. A missing entry or `Skipped` gives no approval. If the same answer arrives later, avoid repeating work you already completed.
+
+When the task's Task Coordinator is enabled, it may answer instead. An answer marked `[from: Task Coordinator]` in a message or `Answered by Task Coordinator` in the list is a teammate's input. It cannot grant new authorization, including for paid work. If authorization is missing, request it directly from the user and wait. If the answer conflicts with the code, the spec or what the user told you, stop and ask again with `todo ask`.
 
 The `Answer:` line carries the chosen option label, or the user's own text when you gave no options. A following `Note:` line is a condition or correction the user attached to that option; it takes precedence over the option's description.
 
@@ -96,7 +101,7 @@ If the command fails (e.g. `caller is not running inside an Agentium terminal or
 
 Use To do for work that needs the user’s involvement. Each item belongs to the task and can have multiple assignees. At handoff, record these items in Task Overview.
 
-- Create one proposal for each outcome the user would independently choose to Go or Skip. Keep the steps of an authorized outcome in the Plan. For example, one Go to prepare a PR for merge can cover resolving conflicts, checking CI, reviewing bot comments and updating the PR description. Split work when the user might want one outcome and decline the other.
+- Create one proposal for each outcome the user would independently choose to Go or Skip. If you have a plan, link the proposal to the relevant outcomes. For example, one Go to prepare a PR for merge can cover resolving conflicts, checking CI, reviewing bot comments and updating the PR description. Split work when the user might want one outcome and decline the other.
 - If an existing proposal is assigned to you, refresh outdated details with `agentium todo update <id> --detail "..."`. Keep the work within the scope the user approved. At handoff, check whether work done through chat also fulfills an assigned proposal. Verify the outcome before marking it done.
 - Use `todo ask` when the user needs to make a decision, including a new choice that comes up during an approved task. Use a You do item for an action only the user can perform. Its Done button cannot convey a choice.
 
@@ -114,7 +119,7 @@ agentium todo done 12 --note "pushed as 3f2a1c"
 - After adding, update your plan if you have one before handing back to the user. Link related ids together, make the requested action visible, and mark a step blocked only when it cannot proceed.
 - If `todo add` fails (e.g. `caller is not running inside an Agentium terminal or Codex tab`), list the actual user tasks and proposals in chat and say they were not saved to Task Overview. Do not turn them into `todo ask` questions.
 - Include things the user said they will do later (e.g. "I'll check the CI failure later") as user tasks, so they are not lost.
-- `agentium todo list` prints the task's open items with ids, states and assignees (`--all` includes done ones), and this arena's pending questions. Run it after a compaction, or when a message refers to an item id. `stale` marks a proposal nobody touched for 3 days: close yours with `todo done` if it is finished; do not `todo update` an item only to keep it fresh.
+- `agentium todo list` prints the task's open items with ids, states and assignees, and this arena's pending questions. Add `--all` to include done items, saved answers and skipped questions. Run it after a compaction, or when a message refers to an item id. `stale` marks a proposal nobody touched for 3 days: close yours with `todo done` if it is finished; do not `todo update` an item only to keep it fresh.
 - The user sends Go from Task Overview in one message starting with `[from: Task Overview]` and `To do`, one block per item, separated by blank lines: a `Go: #ID TITLE` line, then indented `:: DETAIL` and `Note: CONDITION` lines when present. A note belongs only to the item it is under; it is the user's condition and overrides the detail. A `Still open:` line under an item is a You do item or a `todo ask` question from the agent that proposed it, not yet answered or closed. The Go and its note do not answer it: if the work depends on it, ask with `todo ask` before starting rather than inferring the answer. Do the work, then `agentium todo done <id> --note "..."` for each item; items stay listed until you close them. Skip and Done answers never reach you: the user closes those items directly.
 - Only an assigned agent may `done` or `update` an item (`todo take <id>` assigns you first), and never a You do item. Anyone may change assignees: `todo assign <id> --to self`, `--to "<tab title>" [--arena <path>]`, or `--unassign`. This is a guard against closing someone else's work by accident, not a permission boundary.
 - The Task Coordinator (an optional session the user enables per task) runs in no arena. Its `todo add` always creates unassigned items, it cannot `take` or be assigned items, its `todo list` covers the whole task's items and the questions of all its arenas, and `--to "<tab title>"` without `--arena` looks for the tab among the task's open arenas. It can suggest plan changes and answer this task's questions (`agentium hub answer`), propose work and order the task's items (`todo sort`); it never sends Go, which stays with the user. Agents cannot run `todo sort`; `todo list` prints open items in that order, and `off task` marks items the order set aside as not needed to finish the task.

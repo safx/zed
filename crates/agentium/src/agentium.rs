@@ -450,11 +450,32 @@ pub use inbox_todo_view::{
     TodoState, validate_todo_title,
 };
 
-/// Reply payload for `todo list`: the items of the caller's task.
-#[derive(serde::Serialize)]
+#[derive(Default, serde::Serialize)]
 pub struct TodoListReply {
     pub items: Vec<TodoListEntry>,
     pub questions: Vec<serde_json::Value>,
+    // Older CLIs treat every entry in `questions` as awaiting an answer.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub resolved_questions: Vec<serde_json::Value>,
+}
+
+impl TodoListReply {
+    fn add_question(&mut self, question: &InboxQuestion, all: bool, owner: &str, own: bool) {
+        if let Some(resolution) = &question.resolution {
+            if all {
+                self.resolved_questions.push(serde_json::json!({
+                    "id": question.id, "question": question.question, "resolution": resolution,
+                    "owner": owner, "own": own,
+                }));
+            }
+        } else {
+            self.questions.push(serde_json::json!({
+                "id": question.id, "question": question.question, "context": question.context,
+                "options": question.options, "recommended": question.recommended, "assumed": question.assumed,
+                "owner": owner, "own": own,
+            }));
+        }
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -4660,8 +4681,6 @@ impl AgentiumApp {
         })
     }
 
-    /// The items of the caller's task (open ones unless `all`), and the
-    /// pending questions of its arena.
     /// Orders the task's open To do items. Agents may not: each would order
     /// the list for its own work and undo the others' order.
     pub fn todo_sort(
@@ -4735,15 +4754,23 @@ impl AgentiumApp {
                 stale: item.is_stale(now),
             })
             .collect();
-        let questions = self.inbox_questions.iter()
-            .filter(|question| question.resolution.is_none() && self.question_in_scope(question, &question_arenas, &[], cx))
-            .map(|question| serde_json::json!({
-                "id": question.id, "question": question.question, "context": question.context,
-                "options": question.options, "recommended": question.recommended, "assumed": question.assumed,
-                "owner": question.live_tab().map(|(_, _, item)| item.tab_content_text(0, cx).to_string()).unwrap_or_else(|| "Agent (not restored)".into()),
-                "own": question.belongs_to(caller.item.item_id(), caller.asker.as_ref()),
-            })).collect();
-        Ok(TodoListReply { items, questions })
+        let mut reply = TodoListReply {
+            items,
+            ..Default::default()
+        };
+        for question in &self.inbox_questions {
+            if !self.question_in_scope(question, &question_arenas, &[], cx) {
+                continue;
+            }
+            let owner = question
+                .live_tab()
+                .map(|(_, _, item)| item.tab_content_text(0, cx).to_string())
+                .unwrap_or_else(|| "Agent (not restored)".into());
+            let own = question.belongs_to(caller.item.item_id(), caller.asker.as_ref());
+            reply.add_question(question, all, &owner, own);
+        }
+        reply.resolved_questions.reverse();
+        Ok(reply)
     }
 
     /// Starts an agent tab in the arena for the item and assigns the
@@ -8308,6 +8335,26 @@ fn overview_section_header(title: &'static str, colors: &theme::ThemeColors) -> 
         .child(div().flex_1().h_px().bg(colors.border))
 }
 
+fn answered_question_heading(
+    question_id: u64,
+    question: &str,
+    plan_buttons: Vec<AnyElement>,
+) -> impl IntoElement {
+    h_flex()
+        .items_start()
+        .gap_1()
+        .children(plan_buttons)
+        .child(
+            div()
+                .debug_selector(|| format!("answered-question-title-{question_id}"))
+                .flex_1()
+                .min_w_0()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(format!("#{question_id} {question}")),
+        )
+}
+
 fn arena_agent_icon(
     is_codex: bool,
     has_claude_session: bool,
@@ -10454,18 +10501,16 @@ impl AgentiumApp {
                 v_flex()
                     .id(SharedString::from(format!("answered-question-{question_id}")))
                     .anchor_scroll(overview.plans.links.anchor(question_id))
-                    .children(overview.plans.links.buttons(question_id))
                     .gap_1()
                     .p_2()
                     .border_1()
                     .border_color(border)
                     .rounded_md()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(format!("#{question_id} {question}")),
-                    )
+                    .child(answered_question_heading(
+                        question_id,
+                        &question,
+                        overview.plans.links.buttons(question_id),
+                    ))
                     .child(div().text_sm().child(resolution))
                     .children(asker_line)
                     .into_any_element(),
@@ -13656,6 +13701,90 @@ mod tests {
             permission_summary(&serde_json::json!({ "server": "github" })),
             r#"{"server":"github"}"#
         );
+    }
+
+    #[gpui::test]
+    fn answered_question_links_share_the_first_title_line(cx: &mut gpui::TestAppContext) {
+        struct Example;
+        impl gpui::Render for Example {
+            fn render(
+                &mut self,
+                _: &mut gpui::Window,
+                _: &mut gpui::Context<Self>,
+            ) -> impl gpui::IntoElement {
+                use gpui::{IntoElement as _, ParentElement as _, Styled as _, px};
+                use ui::{IconButton, IconName};
+
+                let links = vec![
+                    IconButton::new("blocked", IconName::Warning).into_any_element(),
+                    IconButton::new("done", IconName::ListTree).into_any_element(),
+                ];
+                ui::v_flex()
+                    .w(px(260.))
+                    .child(super::answered_question_heading(
+                        42,
+                        "GET /api/v2/users/:userId/icon の200応答に限り、Content-Length を追加する差を認めますか？",
+                        links,
+                    ))
+                    .child(super::answered_question_heading(43, "Retry?", Vec::new()))
+            }
+        }
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+        let (_, visual) = cx.add_window_view(|_, _| Example);
+        let title = visual
+            .debug_bounds("answered-question-title-42")
+            .expect("linked title");
+        let plain = visual
+            .debug_bounds("answered-question-title-43")
+            .expect("plain title");
+        let blocked = visual.debug_bounds("ICON-Warning").expect("blocked link");
+        let done = visual
+            .debug_bounds("ICON-ListTree")
+            .expect("completed link");
+        assert_eq!(blocked.top(), title.top());
+        assert_eq!(done.top(), title.top());
+        assert!(blocked.right() <= done.left() && done.right() <= title.left());
+        assert_eq!(plain.left(), blocked.left());
+        assert!(title.size.height > plain.size.height);
+        assert!(title.bottom() <= plain.top());
+    }
+
+    #[test]
+    fn todo_list_only_includes_saved_answers_with_all() -> anyhow::Result<()> {
+        let mut question: InboxQuestion = serde_json::from_value(serde_json::json!({
+            "id": 42, "question": "Allow the header?", "arena_name": "api",
+            "options": [{"label": "Allow", "description": null}], "recommended": 0,
+            "assumed": true,
+        }))?;
+        let mut pending = super::TodoListReply::default();
+        pending.add_question(&question, false, "inspector", true);
+        assert_eq!(pending.questions.len(), 1);
+        assert!(
+            serde_json::to_value(&pending)?
+                .get("resolved_questions")
+                .is_none()
+        );
+
+        question.resolve("Answered: Allow\nNote: GET 200 only".into());
+        let mut open = super::TodoListReply::default();
+        open.add_question(&question, false, "inspector", true);
+        assert!(open.questions.is_empty() && open.resolved_questions.is_empty());
+
+        let mut all = super::TodoListReply::default();
+        all.add_question(&question, true, "inspector", true);
+        assert!(all.questions.is_empty());
+        assert_eq!(
+            all.resolved_questions,
+            vec![serde_json::json!({
+                "id": 42, "question": "Allow the header?", "owner": "inspector", "own": true,
+                "resolution": "Answered: Allow\nNote: GET 200 only",
+            })]
+        );
+        Ok(())
     }
 
     #[test]

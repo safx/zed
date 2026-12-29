@@ -447,7 +447,7 @@ Use `agentium todo ask "Question" --option "Choice::Explanation" --recommended 1
 
 Task Overview lists questions under **Questions** as one list in the order they were asked, those awaiting an answer before those the agent went on assuming, each ending with **Asked by** and the agent's tab (click it to open the tab; a closed tab is named like a closed To do assignee). Each question starts with its number, `#id`, from the same counter as To do items; while the asking tab is open, clicking the number opens it too. In Task Overview, a question's title, context and options can be selected with the mouse and copied with `Cmd+C`, each on its own; a drag that selects an option's text does not choose the option. Answered ones are folded under **Answered**, newest first, each starting with its number. Choose an option, add an optional note, then press **Go**; delivery failures remain pending. **Skip** closes the question without an answer only after you pick **Skip without answering** in the menu it opens, since nothing reopens a skipped question. Questions contribute to the sidebar’s To do count.
 
-`todo list` includes pending questions in the current arena. Saved questions from earlier versions are retained, and answers are persisted.
+`agentium todo list` shows pending questions in the current arena. Use `agentium todo list --all` to see answered and skipped questions as well. Each entry shows the question number, who asked it, and the saved answer with any note. Answers from the Task Coordinator and skipped questions are labeled separately. You can check the answer while its message is still queued in Codex. Saved questions from earlier versions are retained across restarts.
 
 ### To do items
 
